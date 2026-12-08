@@ -365,6 +365,7 @@ vulnerabilities.
   sRGB gamut are clipped.
 - RAW support is limited to Canon CR2 and develops with camera white balance
   and automatic brightness.
+- SVG and other vector formats are not supported.
 - The server only produces files and metadata; integrating images into pages
   and credits is done by the agent according to the project's conventions.
 

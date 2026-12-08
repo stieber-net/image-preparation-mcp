@@ -8,6 +8,16 @@ Sidecar compatibility follows its own `schema_version`.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-08
+
+### Changed
+
+- Agent skill: check for unsupported vector formats such as SVG early, and
+  mention that a running development server may need a restart after
+  migrating to build-time sidecar reading.
+- README lists SVG as unsupported.
+- CI no longer runs on macOS because hosted runners were rarely available.
+
 ## [0.1.0] - 2026-12-08
 
 First public release.
@@ -33,5 +43,6 @@ First public release.
   the working directory unless it is a home or root directory.
 - Bundled agent skill, printed or installed with `image-preparation-mcp skill`.
 
-[Unreleased]: https://github.com/stieber-net/image-preparation-mcp/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/stieber-net/image-preparation-mcp/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/stieber-net/image-preparation-mcp/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/stieber-net/image-preparation-mcp/releases/tag/v0.1.0
