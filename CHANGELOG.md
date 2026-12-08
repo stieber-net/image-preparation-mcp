@@ -8,6 +8,8 @@ Sidecar compatibility follows its own `schema_version`.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-08
+
 First public release.
 
 ### Added
@@ -31,4 +33,5 @@ First public release.
   the working directory unless it is a home or root directory.
 - Bundled agent skill, printed or installed with `image-preparation-mcp skill`.
 
-[Unreleased]: https://github.com/stieber-net/image-preparation-mcp/commits/main
+[Unreleased]: https://github.com/stieber-net/image-preparation-mcp/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/stieber-net/image-preparation-mcp/releases/tag/v0.1.0
