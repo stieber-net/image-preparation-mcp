@@ -1,0 +1,31 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format
+is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
+project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Before 1.0, minor versions may contain breaking changes to the tools.
+Sidecar compatibility follows its own `schema_version`.
+
+## [Unreleased]
+
+First public release.
+
+### Added
+
+- MCP server `image-preparation` with the tools `inspect_source`,
+  `prepare_image`, `prepare_images`, `reprocess_image`, `update_metadata` and
+  `inventory_entry`.
+- JPG and WebP output with maximum size, centered aspect-ratio crop, quality
+  and per-file byte limits; Canon CR2 input via rawpy/LibRaw.
+- Output variants: several sizes or aspect ratios from one source in one
+  sidecar.
+- Batch processing of up to 50 images with a precheck before any file is
+  written.
+- Reprocessing from the original copy or a verified source, with rollback.
+- Sidecar format version 1 with a published JSON Schema
+  (`image-preparation-mcp schema`).
+- Write access restricted to directories given with `--allow`, defaulting to
+  the working directory unless it is a home or root directory.
+- Bundled agent skill, printed or installed with `image-preparation-mcp skill`.
+
+[Unreleased]: https://github.com/stieber-net/image-preparation-mcp/commits/main

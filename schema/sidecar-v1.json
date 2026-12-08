@@ -1,0 +1,401 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/stieber-net/image-preparation-mcp/main/schema/sidecar-v1.json",
+  "$defs": {
+    "RawDevelopment": {
+      "additionalProperties": true,
+      "properties": {
+        "decoder": {
+          "title": "Decoder",
+          "type": "string"
+        },
+        "white_balance": {
+          "title": "White Balance",
+          "type": "string"
+        },
+        "output_color": {
+          "title": "Output Color",
+          "type": "string"
+        },
+        "auto_brightness": {
+          "title": "Auto Brightness",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "decoder",
+        "white_balance",
+        "output_color",
+        "auto_brightness"
+      ],
+      "title": "RawDevelopment",
+      "type": "object"
+    },
+    "SidecarOutput": {
+      "additionalProperties": true,
+      "properties": {
+        "filename": {
+          "title": "Filename",
+          "type": "string"
+        },
+        "variant": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Variant name; null for the unnamed variant.",
+          "title": "Variant"
+        },
+        "format": {
+          "enum": [
+            "jpg",
+            "webp"
+          ],
+          "title": "Format",
+          "type": "string"
+        },
+        "width": {
+          "minimum": 1,
+          "title": "Width",
+          "type": "integer"
+        },
+        "height": {
+          "minimum": 1,
+          "title": "Height",
+          "type": "integer"
+        },
+        "bytes": {
+          "minimum": 1,
+          "title": "Bytes",
+          "type": "integer"
+        },
+        "quality": {
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Quality",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "filename",
+        "format",
+        "width",
+        "height",
+        "bytes",
+        "quality"
+      ],
+      "title": "SidecarOutput",
+      "type": "object"
+    },
+    "SidecarProcessing": {
+      "additionalProperties": true,
+      "properties": {
+        "copy_original": {
+          "default": false,
+          "title": "Copy Original",
+          "type": "boolean"
+        },
+        "variants": {
+          "items": {
+            "$ref": "#/$defs/StoredVariant"
+          },
+          "maxItems": 10,
+          "minItems": 1,
+          "title": "Variants",
+          "type": "array"
+        }
+      },
+      "required": [
+        "variants"
+      ],
+      "title": "SidecarProcessing",
+      "type": "object"
+    },
+    "SidecarSource": {
+      "additionalProperties": true,
+      "properties": {
+        "filename": {
+          "description": "Original filename; may be private.",
+          "title": "Filename",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "filename",
+        "sha256"
+      ],
+      "title": "SidecarSource",
+      "type": "object"
+    },
+    "StoredMetadata": {
+      "additionalProperties": true,
+      "properties": {
+        "title": {
+          "default": "",
+          "maxLength": 2000,
+          "title": "Title",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "maxLength": 4000,
+          "title": "Description",
+          "type": "string"
+        },
+        "alt": {
+          "default": "",
+          "description": "Alternative text; may be empty for decorative images.",
+          "maxLength": 2000,
+          "title": "Alt",
+          "type": "string"
+        },
+        "caption": {
+          "default": "",
+          "description": "Visible caption.",
+          "maxLength": 2000,
+          "title": "Caption",
+          "type": "string"
+        },
+        "creator": {
+          "default": "",
+          "maxLength": 2000,
+          "title": "Creator",
+          "type": "string"
+        },
+        "source_url": {
+          "default": "",
+          "maxLength": 2000,
+          "title": "Source Url",
+          "type": "string"
+        },
+        "license": {
+          "default": "",
+          "maxLength": 2000,
+          "title": "License",
+          "type": "string"
+        },
+        "license_url": {
+          "default": "",
+          "maxLength": 2000,
+          "title": "License Url",
+          "type": "string"
+        },
+        "attribution": {
+          "default": "",
+          "description": "Required credit text.",
+          "maxLength": 4000,
+          "title": "Attribution",
+          "type": "string"
+        },
+        "notes": {
+          "default": "",
+          "maxLength": 4000,
+          "title": "Notes",
+          "type": "string"
+        }
+      },
+      "title": "StoredMetadata",
+      "type": "object"
+    },
+    "StoredOptions": {
+      "additionalProperties": true,
+      "properties": {
+        "formats": {
+          "items": {
+            "enum": [
+              "jpg",
+              "webp"
+            ],
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 1,
+          "title": "Formats",
+          "type": "array"
+        },
+        "max_width": {
+          "default": 1600,
+          "maximum": 20000,
+          "minimum": 1,
+          "title": "Max Width",
+          "type": "integer"
+        },
+        "max_height": {
+          "default": 1200,
+          "maximum": 20000,
+          "minimum": 1,
+          "title": "Max Height",
+          "type": "integer"
+        },
+        "aspect_width": {
+          "anyOf": [
+            {
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "With aspect_height: crop centrally to this aspect ratio.",
+          "title": "Aspect Width"
+        },
+        "aspect_height": {
+          "anyOf": [
+            {
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Aspect Height"
+        },
+        "quality": {
+          "default": 85,
+          "description": "Starting quality; lowered to reach max_bytes.",
+          "maximum": 100,
+          "minimum": 40,
+          "title": "Quality",
+          "type": "integer"
+        },
+        "max_bytes": {
+          "anyOf": [
+            {
+              "maximum": 104857600,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Target size per file.",
+          "title": "Max Bytes"
+        },
+        "jpeg_background": {
+          "default": "#ffffff",
+          "description": "JPEG background for transparent images.",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "title": "Jpeg Background",
+          "type": "string"
+        }
+      },
+      "title": "StoredOptions",
+      "type": "object"
+    },
+    "StoredVariant": {
+      "additionalProperties": true,
+      "properties": {
+        "name": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name"
+        },
+        "options": {
+          "$ref": "#/$defs/StoredOptions"
+        }
+      },
+      "required": [
+        "options"
+      ],
+      "title": "StoredVariant",
+      "type": "object"
+    }
+  },
+  "additionalProperties": true,
+  "description": "JSON sidecar written next to prepared images. Outputs are referenced by filename only.",
+  "properties": {
+    "$schema": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": "https://raw.githubusercontent.com/stieber-net/image-preparation-mcp/main/schema/sidecar-v1.json",
+      "title": "$Schema"
+    },
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "source": {
+      "$ref": "#/$defs/SidecarSource"
+    },
+    "metadata": {
+      "$ref": "#/$defs/StoredMetadata"
+    },
+    "processing": {
+      "$ref": "#/$defs/SidecarProcessing"
+    },
+    "outputs": {
+      "items": {
+        "$ref": "#/$defs/SidecarOutput"
+      },
+      "title": "Outputs",
+      "type": "array"
+    },
+    "original_copy": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Filename of the original copy next to the sidecar.",
+      "title": "Original Copy"
+    },
+    "raw_development": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawDevelopment"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Present only for developed RAW sources."
+    }
+  },
+  "required": [
+    "schema_version",
+    "source",
+    "metadata",
+    "processing",
+    "outputs"
+  ],
+  "title": "Image preparation sidecar",
+  "type": "object"
+}

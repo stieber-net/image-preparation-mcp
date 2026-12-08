@@ -1,0 +1,216 @@
+"""Tool input models and the sidecar file format."""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+MAX_SOURCE_BYTES = 100 * 1024 * 1024
+MAX_PIXELS = 60_000_000
+MAX_VARIANTS = 10
+MAX_JOBS = 50
+SCHEMA_VERSION = 1
+SCHEMA_URL = "https://raw.githubusercontent.com/stieber-net/image-preparation-mcp/main/schema/sidecar-v1.json"
+REQUIRED_METADATA = ("creator", "license", "attribution")
+VARIANT_NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,39}$"
+
+ImageFormat = Literal["jpg", "webp"]
+
+
+class WorkflowError(ValueError):
+    """An expected, user-facing processing error."""
+
+
+class Metadata(BaseModel):
+    """Descriptive and rights metadata of an image. Unknown values stay empty."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(default="", max_length=2000)
+    description: str = Field(default="", max_length=4000)
+    alt: str = Field(default="", max_length=2000, description="Alternative text; may be empty for decorative images.")
+    caption: str = Field(default="", max_length=2000, description="Visible caption.")
+    creator: str = Field(default="", max_length=2000)
+    source_url: str = Field(default="", max_length=2000)
+    license: str = Field(default="", max_length=2000)
+    license_url: str = Field(default="", max_length=2000)
+    attribution: str = Field(default="", max_length=4000, description="Required credit text.")
+    notes: str = Field(default="", max_length=4000)
+
+
+class MetadataUpdate(BaseModel):
+    """Partial metadata: omitted or null fields stay unchanged, an empty string clears a field."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(default=None, max_length=2000)
+    description: str | None = Field(default=None, max_length=4000)
+    alt: str | None = Field(default=None, max_length=2000)
+    caption: str | None = Field(default=None, max_length=2000)
+    creator: str | None = Field(default=None, max_length=2000)
+    source_url: str | None = Field(default=None, max_length=2000)
+    license: str | None = Field(default=None, max_length=2000)
+    license_url: str | None = Field(default=None, max_length=2000)
+    attribution: str | None = Field(default=None, max_length=4000)
+    notes: str | None = Field(default=None, max_length=4000)
+
+
+class ProcessingOptions(BaseModel):
+    """Output settings of one variant. Images are never upscaled."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    formats: list[ImageFormat] = Field(default_factory=lambda: ["jpg", "webp"], min_length=1, max_length=2)
+    max_width: int = Field(default=1600, ge=1, le=20000)
+    max_height: int = Field(default=1200, ge=1, le=20000)
+    aspect_width: int | None = Field(
+        default=None, ge=1, le=10000, description="With aspect_height: crop centrally to this aspect ratio."
+    )
+    aspect_height: int | None = Field(default=None, ge=1, le=10000)
+    quality: int = Field(default=85, ge=40, le=100, description="Starting quality; lowered to reach max_bytes.")
+    max_bytes: int | None = Field(default=None, ge=1, le=MAX_SOURCE_BYTES, description="Target size per file.")
+    jpeg_background: str = Field(
+        default="#ffffff", pattern=r"^#[0-9a-fA-F]{6}$", description="JPEG background for transparent images."
+    )
+
+    @model_validator(mode="after")
+    def _check(self) -> ProcessingOptions:
+        if len(set(self.formats)) != len(self.formats):
+            raise ValueError("Formats must be unique.")
+        if (self.aspect_width is None) != (self.aspect_height is None):
+            raise ValueError("Both aspect_width and aspect_height must be provided together.")
+        return self
+
+
+class Variant(BaseModel):
+    """One output variant. The unnamed variant is written as <basename>.<ext>, others as <basename>-<name>.<ext>."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, pattern=VARIANT_NAME_PATTERN)
+    options: ProcessingOptions = Field(default_factory=ProcessingOptions)
+
+
+class ImageJob(BaseModel):
+    """One image of a batch. Unset fields fall back to the batch defaults."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_path: str
+    basename: str
+    output_dir: str | None = None
+    sidecar_dir: str | None = None
+    metadata: MetadataUpdate | None = Field(default=None, description="Overrides default metadata field by field.")
+    options: ProcessingOptions | None = None
+    variants: list[Variant] | None = Field(default=None, min_length=1, max_length=MAX_VARIANTS)
+    copy_original: bool | None = None
+
+
+class JobDefaults(BaseModel):
+    """Values shared by all jobs of a batch. options and variants are replaced as a whole by job values."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    output_dir: str | None = None
+    sidecar_dir: str | None = None
+    metadata: MetadataUpdate | None = None
+    options: ProcessingOptions | None = None
+    variants: list[Variant] | None = Field(default=None, min_length=1, max_length=MAX_VARIANTS)
+    copy_original: bool = False
+
+
+# Sidecar file format. Readers accept unknown fields so that optional additions stay within version 1.
+
+
+class StoredMetadata(Metadata):
+    model_config = ConfigDict(extra="allow")
+
+
+class StoredOptions(ProcessingOptions):
+    model_config = ConfigDict(extra="allow")
+
+
+class StoredVariant(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    name: str | None = Field(default=None, pattern=VARIANT_NAME_PATTERN)
+    options: StoredOptions
+
+
+class SidecarSource(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    filename: str = Field(description="Original filename; may be private.")
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class SidecarProcessing(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    copy_original: bool = False
+    variants: list[StoredVariant] = Field(min_length=1, max_length=MAX_VARIANTS)
+
+
+class SidecarOutput(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    filename: str
+    variant: str | None = Field(default=None, description="Variant name; null for the unnamed variant.")
+    format: ImageFormat
+    width: int = Field(ge=1)
+    height: int = Field(ge=1)
+    bytes: int = Field(ge=1)
+    quality: int = Field(ge=1, le=100)
+
+
+class RawDevelopment(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    decoder: str
+    white_balance: str
+    output_color: str
+    auto_brightness: bool
+
+
+class Sidecar(BaseModel):
+    """JSON sidecar written next to prepared images. Outputs are referenced by filename only."""
+
+    model_config = ConfigDict(extra="allow", populate_by_name=True, title="Image preparation sidecar")
+
+    schema_uri: str | None = Field(default=SCHEMA_URL, alias="$schema")
+    schema_version: Literal[1]
+    source: SidecarSource
+    metadata: StoredMetadata
+    processing: SidecarProcessing
+    outputs: list[SidecarOutput]
+    original_copy: str | None = Field(default=None, description="Filename of the original copy next to the sidecar.")
+    raw_development: RawDevelopment | None = Field(default=None, description="Present only for developed RAW sources.")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _upgrade_preview_format(cls, data: Any) -> Any:
+        # Sidecars from unreleased versions stored a single variant's options directly in "processing".
+        if isinstance(data, dict) and isinstance(data.get("processing"), dict):
+            processing = data["processing"]
+            if "variants" not in processing:
+                options = dict(processing)
+                copy_original = options.pop("copy_original", False)
+                data = {**data, "processing": {"copy_original": copy_original, "variants": [{"options": options}]}}
+        return data
+
+    def to_json(self) -> bytes:
+        data = self.model_dump(mode="json", by_alias=True)
+        if data.get("raw_development") is None:
+            data.pop("raw_development", None)
+        return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def sidecar_json_schema() -> dict[str, Any]:
+    schema = Sidecar.model_json_schema(by_alias=True, mode="serialization")
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": SCHEMA_URL,
+        **schema,
+    }

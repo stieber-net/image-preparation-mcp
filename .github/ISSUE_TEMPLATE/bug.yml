@@ -1,0 +1,42 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please report security vulnerabilities privately as described in SECURITY.md.
+        Do not attach private photos or images you are not allowed to share.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Include the tool call (tool name and arguments) and the result or error message.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Ideally with a small generated test image or a description of the source (format, size, color mode).
+  - type: input
+    id: version
+    attributes:
+      label: image-preparation-mcp version
+      description: Output of `image-preparation-mcp --version`
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, Python version and MCP client
+      placeholder: Windows 11, Python 3.13, Claude Code 2.x
+    validations:
+      required: true

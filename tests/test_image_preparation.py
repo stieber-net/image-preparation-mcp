@@ -1,0 +1,559 @@
+import contextlib
+import hashlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from PIL import ExifTags, Image
+
+from image_preparation_mcp.access import AccessError, WriteAccess
+from image_preparation_mcp.models import (
+    ImageJob,
+    JobDefaults,
+    Metadata,
+    MetadataUpdate,
+    ProcessingOptions,
+    Variant,
+    WorkflowError,
+)
+from image_preparation_mcp.processing import (
+    _is_cr2,
+    inspect_image,
+    inventory_entry,
+    process_batch,
+    process_image,
+    reprocess_image,
+    update_metadata,
+)
+
+
+class TempDirTestCase(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.source = self.root / "source.png"
+        Image.new("RGBA", (80, 40), (255, 0, 0, 128)).save(self.source)
+        self.output = self.root / "output"
+
+    def sidecar(self, path: Path) -> dict:
+        return json.loads(path.read_text(encoding="utf-8"))
+
+
+class PrepareImageTests(TempDirTestCase):
+    def test_outputs_sidecar_copy_and_inventory(self):
+        result = process_image(
+            str(self.source),
+            str(self.output),
+            "photo",
+            Metadata(title="A | B", creator="Author", license="CC BY 4.0", attribution="Author"),
+            ProcessingOptions(max_width=20, max_height=20, aspect_width=1, aspect_height=1),
+            copy_original=True,
+        )
+        self.assertEqual(len(result["outputs"]), 2)
+        self.assertEqual((self.output / "photo.original.png").read_bytes(), self.source.read_bytes())
+        with Image.open(self.output / "photo.jpg") as jpg, Image.open(self.output / "photo.webp") as webp:
+            self.assertEqual((jpg.size, webp.size), ((20, 20), (20, 20)))
+            self.assertEqual((jpg.mode, webp.mode), ("RGB", "RGBA"))
+        sidecar = self.sidecar(self.output / "photo.json")
+        self.assertEqual(sidecar["metadata"]["license"], "CC BY 4.0")
+        self.assertEqual(sidecar["source"]["filename"], "source.png")
+        self.assertTrue(sidecar["processing"]["copy_original"])
+        self.assertNotIn(str(self.root), json.dumps(sidecar))
+        entry = inventory_entry(str(self.output / "photo.json"))
+        self.assertIn(r"A \| B", entry["markdown_row"])
+        self.assertTrue(entry["markdown_header"].startswith("| Files |"))
+        self.assertEqual(entry["entry"]["files"], ["photo.jpg", "photo.webp"])
+        self.assertEqual(entry["entry"]["license"], "CC BY 4.0")
+        self.assertTrue(any("transparency" in warning for warning in result["warnings"]))
+
+    def test_dry_run_and_existing_file_protection(self):
+        dry = process_image(str(self.source), str(self.output), "photo", dry_run=True)
+        self.assertTrue(dry["dry_run"])
+        self.assertFalse(self.output.exists())
+        self.output.mkdir()
+        existing = self.output / "photo.webp"
+        existing.write_bytes(b"keep")
+        with self.assertRaisesRegex(WorkflowError, "photo.webp"):
+            process_image(str(self.source), str(self.output), "photo")
+        self.assertEqual(existing.read_bytes(), b"keep")
+        self.assertFalse((self.output / "photo.jpg").exists())
+
+    def test_exif_orientation_and_no_license_inference(self):
+        source = self.root / "oriented.jpg"
+        exif = Image.Exif()
+        exif[274] = 6
+        exif[315] = "Artist"
+        exif[33432] = "Copyright information"
+        Image.new("RGB", (40, 20), "blue").save(source, exif=exif)
+        details = inspect_image(str(source))
+        self.assertEqual((details["width"], details["height"]), (20, 40))
+        self.assertEqual(details["exif_suggestions"]["creator"], "Artist")
+        process_image(str(source), str(self.output), "photo")
+        self.assertEqual(self.sidecar(self.output / "photo.json")["metadata"]["license"], "")
+        with Image.open(self.output / "photo.jpg") as result:
+            self.assertEqual(result.size, (20, 40))
+            self.assertFalse(result.getexif())
+
+    def test_invalid_inputs_and_size_warning(self):
+        with self.assertRaises(WorkflowError):
+            process_image(str(self.source), str(self.output), "..")
+        with self.assertRaises(ValueError):
+            ProcessingOptions(aspect_width=16)
+        with self.assertRaises(ValueError):
+            ProcessingOptions(formats=["jpg", "jpg"])
+        result = process_image(str(self.source), str(self.output), "x", options=ProcessingOptions(max_bytes=1))
+        self.assertTrue(any("size limit" in warning for warning in result["warnings"]))
+
+    def test_separate_sidecar_dir_holds_sidecar_and_original(self):
+        private = self.root / "private"
+        private.mkdir()
+        (private / "photo.json").write_text("keep", encoding="utf-8")
+        with self.assertRaises(WorkflowError):
+            process_image(str(self.source), str(self.output), "photo", sidecar_dir=str(private))
+        self.assertFalse(self.output.exists())
+        (private / "photo.json").unlink()
+        result = process_image(
+            str(self.source),
+            str(self.output),
+            "photo",
+            Metadata(caption="Caption"),
+            ProcessingOptions(formats=["webp"]),
+            copy_original=True,
+            sidecar_dir=str(private),
+        )
+        self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["photo.webp"])
+        self.assertEqual(sorted(p.name for p in private.iterdir()), ["photo.json", "photo.original.png"])
+        self.assertEqual(result["sidecar"], str(private / "photo.json"))
+        self.assertEqual(self.sidecar(private / "photo.json")["metadata"]["caption"], "Caption")
+
+    def test_variants_share_one_sidecar(self):
+        variants = [
+            Variant(options=ProcessingOptions(formats=["webp"], max_width=40, aspect_width=2, aspect_height=1)),
+            Variant(name="og", options=ProcessingOptions(formats=["webp", "jpg"], max_width=30, max_height=30)),
+        ]
+        result = process_image(str(self.source), str(self.output), "hero", variants=variants)
+        self.assertEqual(
+            [(o["filename"], o["variant"]) for o in result["outputs"]],
+            [("hero.webp", None), ("hero-og.webp", "og"), ("hero-og.jpg", "og")],
+        )
+        self.assertEqual(
+            sorted(p.name for p in self.output.iterdir()), ["hero-og.jpg", "hero-og.webp", "hero.json", "hero.webp"]
+        )
+        with Image.open(self.output / "hero.webp") as hero, Image.open(self.output / "hero-og.webp") as og:
+            self.assertEqual((hero.size, og.size), ((40, 20), (30, 15)))
+        sidecar = self.sidecar(self.output / "hero.json")
+        self.assertEqual([v["name"] for v in sidecar["processing"]["variants"]], [None, "og"])
+
+    def test_invalid_variant_combinations(self):
+        with self.assertRaisesRegex(WorkflowError, "either options or variants"):
+            process_image(str(self.source), str(self.output), "x", options=ProcessingOptions(), variants=[Variant()])
+        with self.assertRaisesRegex(WorkflowError, "unique"):
+            process_image(str(self.source), str(self.output), "x", variants=[Variant(), Variant()])
+        with self.assertRaises(ValueError):
+            Variant(name="Bad Name")
+        self.assertFalse(self.output.exists())
+
+    def test_invalid_sidecar_is_reported(self):
+        sidecar = self.root / "invalid.json"
+        sidecar.write_text("[]", encoding="utf-8")
+        with self.assertRaises(WorkflowError):
+            inventory_entry(str(sidecar))
+        with self.assertRaises(WorkflowError):
+            update_metadata(str(sidecar), MetadataUpdate(license="CC0"))
+        self.assertEqual(sidecar.read_text(encoding="utf-8"), "[]")
+
+    def test_sidecar_with_path_in_output_filename_is_rejected(self):
+        process_image(str(self.source), str(self.output), "photo")
+        path = self.output / "photo.json"
+        data = self.sidecar(path)
+        data["outputs"][0]["filename"] = "../escape.jpg"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(WorkflowError, "invalid filename"):
+            reprocess_image(str(path))
+
+    def test_update_metadata_changes_only_given_fields(self):
+        process_image(str(self.source), str(self.output), "photo", Metadata(title="T", creator="Old", notes="n"))
+        path = self.output / "photo.json"
+        before = self.sidecar(path)
+        dry = update_metadata(str(path), MetadataUpdate(creator="New"), dry_run=True)
+        self.assertEqual(dry["changed_fields"], ["creator"])
+        self.assertEqual(self.sidecar(path), before)
+        result = update_metadata(str(path), MetadataUpdate(creator="New", notes="", caption="C", title="T"))
+        self.assertEqual(result["changed_fields"], ["caption", "creator", "notes"])
+        after = self.sidecar(path)
+        self.assertEqual(
+            [after["metadata"][key] for key in ("title", "creator", "notes", "caption")], ["T", "New", "", "C"]
+        )
+        self.assertEqual(
+            {k: v for k, v in after.items() if k != "metadata"}, {k: v for k, v in before.items() if k != "metadata"}
+        )
+        self.assertEqual([p.name for p in self.output.iterdir() if p.name.startswith(".")], [])
+
+
+class WriteAccessTests(TempDirTestCase):
+    def test_writes_outside_allowed_directories_are_rejected(self):
+        access = WriteAccess([self.root / "allowed"])
+        with self.assertRaisesRegex(AccessError, "not allowed"):
+            process_image(str(self.source), str(self.output), "photo", access=access)
+        with self.assertRaisesRegex(AccessError, "not allowed"):
+            process_image(str(self.source), str(self.root / "allowed" / ".." / "output"), "photo", access=access)
+        process_image(str(self.source), str(self.root / "allowed" / "sub"), "photo", access=access)
+        self.assertFalse(self.output.exists())
+
+    def test_default_is_working_directory_except_home_and_root(self):
+        self.assertEqual(WriteAccess.from_config([], self.root).roots, (self.root,))
+        self.assertEqual(
+            WriteAccess.from_config(["a", str(self.output)], self.root).roots, (self.root / "a", self.output)
+        )
+        for denied in (Path.home(), Path(self.root.anchor)):
+            access = WriteAccess.from_config([], denied)
+            self.assertEqual(access.roots, ())
+            with self.assertRaisesRegex(AccessError, "--allow"):
+                access.check(self.output)
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks unavailable")
+    def test_symlink_out_of_allowed_directory_is_rejected(self):
+        allowed = self.root / "allowed"
+        allowed.mkdir()
+        try:
+            (allowed / "link").symlink_to(self.output, target_is_directory=True)
+        except OSError:
+            self.skipTest("creating symlinks is not permitted")
+        with self.assertRaises(AccessError):
+            WriteAccess([allowed]).check(allowed / "link" / "photo.jpg")
+
+
+class BatchTests(TempDirTestCase):
+    def test_defaults_are_merged_and_each_job_reports_status(self):
+        other = self.root / "other.png"
+        Image.new("RGB", (30, 30), "green").save(other)
+        result = process_batch(
+            [
+                ImageJob(source_path=str(self.source), basename="a", metadata=MetadataUpdate(title="A")),
+                ImageJob(
+                    source_path=str(other),
+                    basename="b",
+                    metadata=MetadataUpdate(creator="Other"),
+                    options=ProcessingOptions(formats=["jpg"]),
+                ),
+            ],
+            JobDefaults(
+                output_dir=str(self.output),
+                metadata=MetadataUpdate(creator="Shared", license="CC0"),
+                options=ProcessingOptions(formats=["webp"]),
+            ),
+        )
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual([job["status"] for job in result["jobs"]], ["ok", "ok"])
+        self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["a.json", "a.webp", "b.jpg", "b.json"])
+        a, b = self.sidecar(self.output / "a.json"), self.sidecar(self.output / "b.json")
+        self.assertEqual(
+            (a["metadata"]["title"], a["metadata"]["creator"], a["metadata"]["license"]), ("A", "Shared", "CC0")
+        )
+        self.assertEqual((b["metadata"]["creator"], b["metadata"]["license"]), ("Other", "CC0"))
+
+    def test_precheck_failure_writes_nothing(self):
+        broken = self.root / "broken.png"
+        broken.write_bytes(b"no image")
+        jobs = [
+            ImageJob(source_path=str(self.source), basename="a"),
+            ImageJob(source_path=str(broken), basename="b"),
+            ImageJob(source_path=str(self.source), basename="a"),
+        ]
+        result = process_batch(jobs, JobDefaults(output_dir=str(self.output)))
+        self.assertEqual(result["status"], "precheck_failed")
+        self.assertEqual([job["status"] for job in result["jobs"]], ["ok", "error", "error"])
+        self.assertIn("Unable to read", result["jobs"][1]["error"])
+        self.assertIn("job 0", result["jobs"][2]["error"])
+        self.assertFalse(self.output.exists())
+        missing = process_batch([ImageJob(source_path=str(self.source), basename="a")])
+        self.assertIn("output_dir", missing["jobs"][0]["error"])
+
+
+class ReprocessTests(TempDirTestCase):
+    def setUp(self):
+        super().setUp()
+        process_image(
+            str(self.source),
+            str(self.output),
+            "photo",
+            Metadata(creator="Author"),
+            ProcessingOptions(max_width=40),
+            copy_original=True,
+        )
+        self.path = self.output / "photo.json"
+
+    def test_new_variants_replace_own_outputs_and_delete_obsolete_ones(self):
+        variants = [
+            Variant(options=ProcessingOptions(formats=["webp"], max_width=20)),
+            Variant(name="small", options=ProcessingOptions(formats=["webp"], max_width=10)),
+        ]
+        dry = reprocess_image(str(self.path), variants=variants, dry_run=True)
+        self.assertEqual(
+            (dry["replaced"], dry["created"], dry["deleted"]), (["photo.webp"], ["photo-small.webp"], ["photo.jpg"])
+        )
+        self.assertTrue((self.output / "photo.jpg").exists())
+        reprocess_image(str(self.path), variants=variants)
+        self.assertEqual(
+            sorted(p.name for p in self.output.iterdir()),
+            ["photo-small.webp", "photo.json", "photo.original.png", "photo.webp"],
+        )
+        with Image.open(self.output / "photo.webp") as image:
+            self.assertEqual(image.width, 20)
+        sidecar = self.sidecar(self.path)
+        self.assertEqual(sidecar["metadata"]["creator"], "Author")
+        self.assertEqual([o["filename"] for o in sidecar["outputs"]], ["photo.webp", "photo-small.webp"])
+        again = reprocess_image(str(self.path))
+        self.assertEqual((again["replaced"], again["deleted"]), (["photo.webp", "photo-small.webp"], []))
+
+    def test_source_hash_and_foreign_files_are_checked(self):
+        other = self.root / "other.png"
+        Image.new("RGB", (5, 5)).save(other)
+        with self.assertRaisesRegex(WorkflowError, "SHA-256"):
+            reprocess_image(str(self.path), source_path=str(other))
+        (self.output / "photo-og.webp").write_bytes(b"foreign")
+        with self.assertRaisesRegex(WorkflowError, "photo-og.webp"):
+            reprocess_image(str(self.path), variants=[Variant(name="og")])
+        (self.output / "photo.original.png").unlink()
+        with self.assertRaisesRegex(WorkflowError, "source_path"):
+            reprocess_image(str(self.path))
+        result = reprocess_image(str(self.path), source_path=str(self.source))
+        self.assertTrue(any("original copy" in warning for warning in result["warnings"]))
+        with self.assertRaisesRegex(WorkflowError, "output_dir"):
+            reprocess_image(str(self.path), output_dir=str(self.root), source_path=str(self.source))
+
+    def test_failure_restores_previous_files(self):
+        before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        real_replace = os.replace
+        calls = 0
+
+        def failing_replace(src, dst):
+            nonlocal calls
+            calls += 1
+            if calls == 4:
+                raise OSError("disk full")
+            real_replace(src, dst)
+
+        with patch("image_preparation_mcp.processing.os.replace", failing_replace), self.assertRaises(OSError):
+            reprocess_image(str(self.path), options=ProcessingOptions(formats=["webp"], max_width=10))
+        self.assertEqual({p.name: p.read_bytes() for p in self.output.iterdir()}, before)
+
+    def test_preview_sidecar_format_is_read(self):
+        data = self.sidecar(self.path)
+        variant = data["processing"]["variants"][0]["options"]
+        data["processing"] = {**variant, "copy_original": True}
+        for output in data["outputs"]:
+            del output["variant"]
+        del data["$schema"]
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        update_metadata(str(self.path), MetadataUpdate(license="CC0"))
+        upgraded = self.sidecar(self.path)
+        self.assertEqual(upgraded["processing"]["variants"][0]["options"]["max_width"], 40)
+        self.assertTrue(upgraded["processing"]["copy_original"])
+        self.assertIn("$schema", upgraded)
+
+
+class SchemaTests(TempDirTestCase):
+    def test_schema_file_is_current_and_validates_sidecars(self):
+        import jsonschema
+
+        from image_preparation_mcp.models import sidecar_json_schema
+
+        schema_file = Path(__file__).parents[1] / "schema" / "sidecar-v1.json"
+        schema = json.loads(schema_file.read_text(encoding="utf-8"))
+        self.assertEqual(schema, sidecar_json_schema(), "Regenerate with: image-preparation-mcp schema")
+        process_image(
+            str(self.source),
+            str(self.output),
+            "photo",
+            variants=[Variant(), Variant(name="og", options=ProcessingOptions(formats=["webp"]))],
+        )
+        jsonschema.validate(self.sidecar(self.output / "photo.json"), schema)
+
+
+class CR2Tests(TempDirTestCase):
+    def test_cr2_is_developed_and_metadata_is_read_separately(self):
+        source = self.root / "source.CR2"
+        exif = Image.Exif()
+        exif[315] = "Artist"
+        exif[274] = 6
+        exif[ExifTags.IFD.Exif] = {36867: "2020:01:02 03:04:05"}
+        Image.new("RGB", (4, 2), "red").save(source, format="PNG", exif=exif)
+        raw = MagicMock()
+        raw.sizes = SimpleNamespace(raw_width=20, raw_height=10)
+        raw.postprocess.return_value = np.zeros((10, 20, 3), dtype=np.uint8)
+        manager = MagicMock()
+        manager.__enter__.return_value = raw
+        with patch("image_preparation_mcp.processing.rawpy.imread", return_value=manager):
+            details = inspect_image(str(source))
+            self.assertEqual((details["format"], details["width"], details["height"]), ("CR2", 20, 10))
+            self.assertEqual(details["exif_suggestions"]["creator"], "Artist")
+            self.assertEqual(details["exif_suggestions"]["date_taken"], "2020:01:02 03:04:05")
+            result = process_image(str(source), str(self.output), "photo")
+        self.assertEqual(result["outputs"][0]["width"], 20)
+        sidecar = self.sidecar(self.output / "photo.json")
+        self.assertEqual(sidecar["raw_development"]["output_color"], "sRGB")
+        self.assertEqual(sidecar["metadata"]["license"], "")
+
+    def test_invalid_cr2_is_not_decoded_as_a_preview(self):
+        source = self.root / "broken.CR2"
+        source.write_bytes(b"not a RAW file")
+        with self.assertRaisesRegex(WorkflowError, "Unable to develop CR2"):
+            inspect_image(str(source))
+        with self.assertRaisesRegex(WorkflowError, "Unable to develop CR2"):
+            process_image(str(source), str(self.output), "photo")
+        self.assertFalse(self.output.exists())
+
+    def test_cr2_sensor_size_is_checked_before_developing(self):
+        source = self.root / "large.CR2"
+        source.write_bytes(b"RAW")
+        raw = MagicMock()
+        raw.sizes = SimpleNamespace(raw_width=60_000_001, raw_height=1)
+        manager = MagicMock()
+        manager.__enter__.return_value = raw
+        with (
+            patch("image_preparation_mcp.processing.rawpy.imread", return_value=manager),
+            self.assertRaisesRegex(WorkflowError, "60 megapixel"),
+        ):
+            inspect_image(str(source))
+        raw.postprocess.assert_not_called()
+
+    def test_cr2_signature_is_recognized_without_extension(self):
+        self.assertTrue(_is_cr2(b"II*\x00\x10\x00\x00\x00CR\x02\x00", Path("raw.dat")))
+
+
+class CLITests(TempDirTestCase):
+    def test_skill_install_does_not_replace_a_differing_copy(self):
+        from image_preparation_mcp.cli import main, skill_text
+
+        def run(*args: str) -> int:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return main(list(args))
+
+        self.assertIn("name: image-preparation", skill_text())
+        self.assertEqual(run("skill", "--install", str(self.root)), 0)
+        installed = self.root / "image-preparation" / "SKILL.md"
+        self.assertEqual(installed.read_text(encoding="utf-8"), skill_text())
+        installed.write_text("changed", encoding="utf-8")
+        self.assertEqual(run("skill", "--install", str(self.root)), 1)
+        self.assertEqual(installed.read_text(encoding="utf-8"), "changed")
+        self.assertEqual(run("skill", "--install", str(self.root), "--force"), 0)
+        self.assertEqual(installed.read_text(encoding="utf-8"), skill_text())
+
+
+class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_stdio_server(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            source = root / "source.png"
+            Image.new("RGB", (32, 16), "blue").save(source)
+            output = root / "output"
+            params = StdioServerParameters(
+                command=sys.executable, args=["-m", "image_preparation_mcp", "--allow", str(output)]
+            )
+            async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+                init = await session.initialize()
+                self.assertEqual(init.server_info.name, "image-preparation")
+                self.assertIn(str(output), init.instructions or "")
+                tools = await session.list_tools()
+                self.assertEqual(
+                    {tool.name for tool in tools.tools},
+                    {
+                        "inspect_source",
+                        "prepare_image",
+                        "prepare_images",
+                        "reprocess_image",
+                        "update_metadata",
+                        "inventory_entry",
+                    },
+                )
+                inspected = await session.call_tool("inspect_source", {"source_path": str(source)})
+                self.assertFalse(inspected.is_error)
+                self.assertEqual((inspected.structured_content or {})["width"], 32)
+                outside = await session.call_tool(
+                    "prepare_image", {"source_path": str(source), "output_dir": str(root / "x"), "basename": "t"}
+                )
+                self.assertTrue(outside.is_error)
+                prepared = await session.call_tool(
+                    "prepare_image",
+                    {
+                        "source_path": str(source),
+                        "output_dir": str(output),
+                        "basename": "test",
+                        "metadata": {"creator": "Artist", "license": "CC BY 4.0"},
+                        "variants": [{"options": {"max_width": 16}}, {"name": "og", "options": {"formats": ["jpg"]}}],
+                    },
+                )
+                self.assertFalse(prepared.is_error)
+                self.assertTrue((output / "test.webp").exists())
+                self.assertTrue((output / "test-og.jpg").exists())
+                duplicate = await session.call_tool(
+                    "prepare_image", {"source_path": str(source), "output_dir": str(output), "basename": "test"}
+                )
+                self.assertTrue(duplicate.is_error)
+                batch = await session.call_tool(
+                    "prepare_images",
+                    {"jobs": [{"source_path": str(source), "basename": "b"}], "defaults": {"output_dir": str(output)}},
+                )
+                self.assertEqual((batch.structured_content or {})["status"], "completed")
+                sidecar = str(output / "test.json")
+                inventory = await session.call_tool("inventory_entry", {"sidecar_path": sidecar})
+                self.assertIn("Artist", (inventory.structured_content or {})["markdown_row"])
+                updated = await session.call_tool(
+                    "update_metadata", {"sidecar_path": sidecar, "metadata": {"caption": "Caption"}}
+                )
+                self.assertEqual((updated.structured_content or {})["changed_fields"], ["caption"])
+                reprocessed = await session.call_tool(
+                    "reprocess_image", {"sidecar_path": sidecar, "source_path": str(source), "dry_run": True}
+                )
+                self.assertFalse(reprocessed.is_error)
+                self.assertEqual((reprocessed.structured_content or {})["deleted"], [])
+
+    @unittest.skipUnless(os.environ.get("IMAGE_PREPARATION_TEST_CR2"), "No local CR2 fixture specified")
+    async def test_real_cr2_over_stdio(self):
+        source = Path(os.environ["IMAGE_PREPARATION_TEST_CR2"])
+        original_hash = hashlib.sha256(source.read_bytes()).digest()
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "output"
+            params = StdioServerParameters(
+                command=sys.executable, args=["-m", "image_preparation_mcp", "--allow", temp]
+            )
+            async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+                await session.initialize()
+                details = await session.call_tool("inspect_source", {"source_path": str(source)})
+                self.assertFalse(details.is_error)
+                inspected = details.structured_content or {}
+                self.assertEqual(inspected["format"], "CR2")
+                self.assertGreater(inspected["width"] * inspected["height"], 1536 * 1024)
+                args = {
+                    "source_path": str(source),
+                    "output_dir": str(output),
+                    "basename": "test",
+                    "options": {"max_width": 5000, "max_height": 5000},
+                }
+                dry = await session.call_tool("prepare_image", {**args, "dry_run": True})
+                self.assertFalse(dry.is_error)
+                self.assertFalse(output.exists())
+                prepared = await session.call_tool("prepare_image", args)
+                self.assertFalse(prepared.is_error)
+                for extension in ("jpg", "webp"):
+                    with Image.open(output / f"test.{extension}") as image:
+                        self.assertEqual(image.size, (inspected["width"], inspected["height"]))
+                sidecar = json.loads((output / "test.json").read_text(encoding="utf-8"))
+                self.assertEqual(sidecar["metadata"]["license"], "")
+                self.assertEqual(sidecar["raw_development"]["decoder"], "rawpy/LibRaw")
+        self.assertEqual(hashlib.sha256(source.read_bytes()).digest(), original_hash)
+
+
+if __name__ == "__main__":
+    unittest.main()

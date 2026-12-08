@@ -1,0 +1,33 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.stieber-net/image-preparation-mcp",
+  "title": "Image Preparation",
+  "description": "Prepare local images as JPG/WebP and record license and attribution in JSON sidecars.",
+  "repository": {
+    "url": "https://github.com/stieber-net/image-preparation-mcp",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "image-preparation-mcp",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--allow",
+          "description": "Directory the server may write images and sidecars to, usually your project directory. Defaults to the working directory unless it is a home or root directory.",
+          "format": "filepath",
+          "isRepeated": true,
+          "isRequired": false
+        }
+      ]
+    }
+  ]
+}
