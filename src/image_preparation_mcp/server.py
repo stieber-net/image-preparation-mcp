@@ -24,6 +24,7 @@ Rules:
 - Follow the target project's conventions for locations and credits; never overwrite files silently.
 - Sidecars and original copies may contain private data (original filename, GPS); keep them out of public
   folders unless the user decides otherwise.
+- Outputs are converted to sRGB and carry no camera EXIF or GPS. Embed credits (mbed_credits) only with verified values.
 - Paths are absolute. {access}
 The packaged agent skill (`image-preparation-mcp skill`) describes the complete workflow.
 """
@@ -74,6 +75,7 @@ def create_server(access: WriteAccess) -> MCPServer:
         copy_original: bool = False,
         sidecar_dir: str | None = None,
         dry_run: bool = False,
+        embed_credits: bool = False,
     ) -> dict[str, Any]:
         """Convert a local image into JPG/WebP files plus one JSON sidecar. Existing files are never overwritten.
 
@@ -81,6 +83,8 @@ def create_server(access: WriteAccess) -> MCPServer:
         (the unnamed variant is written as <basename>.<ext>, a named one as <basename>-<name>.<ext>).
         An aspect ratio crops centrally; images are never upscaled. The sidecar and an optional original copy
         go to `sidecar_dir` if given, otherwise to `output_dir`. `dry_run` computes results without writing.
+        Embedded color profiles are converted to sRGB; camera EXIF and GPS are never copied. `embed_credits`
+        writes creator, license, attribution and source from the metadata into the files (XMP; EXIF if ASCII).
         """
         return _guard(
             lambda: processing.process_image(
@@ -94,6 +98,7 @@ def create_server(access: WriteAccess) -> MCPServer:
                 sidecar_dir,
                 dry_run,
                 access,
+                embed_credits,
             )
         )
 
@@ -120,6 +125,7 @@ def create_server(access: WriteAccess) -> MCPServer:
         options: ProcessingOptions | None = None,
         variants: Variants = None,
         dry_run: bool = False,
+        embed_credits: bool | None = None,
     ) -> dict[str, Any]:
         """Regenerate the images of an existing sidecar, keeping its metadata.
 
@@ -127,11 +133,11 @@ def create_server(access: WriteAccess) -> MCPServer:
         Without `options`/`variants` the recorded settings are reused. `output_dir` defaults to the sidecar's
         directory. Only outputs listed in the sidecar are replaced; outputs no longer produced are deleted;
         other existing files abort the call. Changes are rolled back on failure. Use `dry_run` to review the
-        replaced, created and deleted files first.
+        replaced, created and deleted files first. `embed_credits` defaults to the recorded setting.
         """
         return _guard(
             lambda: processing.reprocess_image(
-                sidecar_path, output_dir, source_path, options, variants, dry_run, access
+                sidecar_path, output_dir, source_path, options, variants, dry_run, access, embed_credits
             )
         )
 
@@ -140,6 +146,7 @@ def create_server(access: WriteAccess) -> MCPServer:
         """Change metadata fields of an existing sidecar; images and other sidecar data stay unchanged.
 
         Only the given fields change; an empty string clears a field. Licenses are never inferred.
+        If credits are embedded in the images, call reprocess_image afterwards to refresh them.
         """
         return _guard(lambda: processing.update_metadata(sidecar_path, metadata, dry_run, access))
 

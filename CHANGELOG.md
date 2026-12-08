@@ -24,6 +24,9 @@ First public release.
 - Reprocessing from the original copy or a verified source, with rollback.
 - Sidecar format version 1 with a published JSON Schema
   (`image-preparation-mcp schema`).
+- Conversion of embedded ICC color profiles to sRGB.
+- Optional embedding of credit metadata as XMP and EXIF (`embed_credits`);
+  camera EXIF and GPS data are never copied to outputs.
 - Write access restricted to directories given with `--allow`, defaulting to
   the working directory unless it is a home or root directory.
 - Bundled agent skill, printed or installed with `image-preparation-mcp skill`.

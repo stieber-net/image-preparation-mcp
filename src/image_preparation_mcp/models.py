@@ -106,6 +106,7 @@ class ImageJob(BaseModel):
     options: ProcessingOptions | None = None
     variants: list[Variant] | None = Field(default=None, min_length=1, max_length=MAX_VARIANTS)
     copy_original: bool | None = None
+    embed_credits: bool | None = None
 
 
 class JobDefaults(BaseModel):
@@ -119,6 +120,7 @@ class JobDefaults(BaseModel):
     options: ProcessingOptions | None = None
     variants: list[Variant] | None = Field(default=None, min_length=1, max_length=MAX_VARIANTS)
     copy_original: bool = False
+    embed_credits: bool = False
 
 
 # Sidecar file format. Readers accept unknown fields so that optional additions stay within version 1.
@@ -150,6 +152,9 @@ class SidecarProcessing(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     copy_original: bool = False
+    embed_credits: bool = Field(
+        default=False, description="Credit metadata is embedded as XMP and, where ASCII-only, EXIF in the outputs."
+    )
     variants: list[StoredVariant] = Field(min_length=1, max_length=MAX_VARIANTS)
 
 

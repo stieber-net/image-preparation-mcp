@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import rawpy
-from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
+from PIL import ExifTags, Image, ImageCms, ImageOps, UnidentifiedImageError
 from pydantic import ValidationError
 
 from .access import WriteAccess
@@ -47,6 +47,11 @@ RAW_DEVELOPMENT = RawDevelopment(
     decoder="rawpy/LibRaw", white_balance="camera_if_available", output_color="sRGB", auto_brightness=True
 )
 INVENTORY_HEADER = "| Files | Title | Creator | License | Attribution | Source |\n|---|---|---|---|---|---|"
+CREDIT_FIELDS = ("creator", "license", "license_url", "attribution", "source_url")
+SRGB_PROFILE = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB"))
+SRGB_ICC = SRGB_PROFILE.tobytes()
+ICC_MODES = {"RGB": ("RGB", "RGBA", "P"), "GRAY": ("L", "LA"), "CMYK": ("CMYK",)}
+ICC_INPUT_MODE = {"RGB": "RGB", "GRAY": "L", "CMYK": "CMYK"}
 
 
 # Reading sources
@@ -209,12 +214,87 @@ def _resize(image: Image.Image, options: ProcessingOptions) -> Image.Image:
     return converted
 
 
-def _encode(image: Image.Image, fmt: str, options: ProcessingOptions) -> tuple[bytes, int]:
+def _to_srgb(image: Image.Image, icc: bytes | None) -> tuple[Image.Image, bytes | None, str | None]:
+    """Convert an image with an embedded ICC profile to sRGB; return the image, output profile and a warning."""
+    if not icc:
+        return image, None, None
+    try:
+        profile = ImageCms.ImageCmsProfile(io.BytesIO(icc))
+        space = str(getattr(profile.profile, "xcolor_space", "")).strip()
+        if space not in ICC_MODES or image.mode not in ICC_MODES[space]:
+            return image, None, f"Embedded {space or 'unknown'} color profile does not match the image; ignored it."
+        alpha = None
+        if "A" in image.getbands() or "transparency" in image.info:
+            alpha = image.convert("RGBA").getchannel("A")
+        base = image if image.mode == ICC_INPUT_MODE[space] else image.convert(ICC_INPUT_MODE[space])
+        converted = ImageCms.profileToProfile(base, profile, SRGB_PROFILE, outputMode="RGB")
+        if converted is None:
+            raise ImageCms.PyCMSError("conversion returned no image")
+        if alpha is not None:
+            converted.putalpha(alpha)
+        return converted, SRGB_ICC, None
+    except (ImageCms.PyCMSError, OSError, ValueError) as exc:
+        return image, None, f"Embedded color profile could not be applied and was ignored: {exc}"
+
+
+def _xml(value: str) -> str:
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def _credit_metadata(metadata: Metadata) -> dict[str, bytes]:
+    """Build EXIF and XMP save parameters from verified credit fields; never includes GPS or camera data."""
+    creator, license_name, license_url = metadata.creator, metadata.license, metadata.license_url
+    attribution, source_url = metadata.attribution, metadata.source_url
+    rights = attribution or license_name
+    if not (creator or rights or license_url or source_url):
+        return {}
+    exif = Image.Exif()
+    if creator and creator.isascii():
+        exif[ExifTags.Base.Artist] = creator
+    if rights and rights.isascii():
+        exif[ExifTags.Base.Copyright] = rights
+
+    def alt(tag: str, value: str) -> str:
+        return f'<{tag}><rdf:Alt><rdf:li xml:lang="x-default">{_xml(value)}</rdf:li></rdf:Alt></{tag}>'
+
+    properties = []
+    if creator:
+        properties.append(f"<dc:creator><rdf:Seq><rdf:li>{_xml(creator)}</rdf:li></rdf:Seq></dc:creator>")
+    if rights:
+        properties.append(alt("dc:rights", rights))
+    if license_name:
+        properties.append(alt("xmpRights:UsageTerms", license_name))
+    if license_url:
+        properties.append(f"<xmpRights:WebStatement>{_xml(license_url)}</xmpRights:WebStatement>")
+    if attribution:
+        properties.append(f"<photoshop:Credit>{_xml(attribution)}</photoshop:Credit>")
+    if source_url:
+        properties.append(f"<dc:source>{_xml(source_url)}</dc:source>")
+    xmp = (
+        '<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+        '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        '<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"'
+        ' xmlns:xmpRights="http://ns.adobe.com/xap/1.0/rights/"'
+        ' xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">'
+        + "".join(properties)
+        + '</rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="r"?>'
+    )
+    result = {"xmp": xmp.encode("utf-8")}
+    if len(exif):
+        result["exif"] = exif.tobytes()
+    return result
+
+
+def _encode(
+    image: Image.Image, fmt: str, options: ProcessingOptions, embedded: dict[str, bytes] | None = None
+) -> tuple[bytes, int]:
     if fmt == "jpg" and image.mode == "RGBA":
         output = Image.new("RGB", image.size, options.jpeg_background)
         output.paste(image, mask=image.getchannel("A"))
     else:
         output = image
+    extra = embedded or {}
     try:
         qualities = list(range(options.quality, 39, -5))
         if qualities[-1] != 40:
@@ -223,9 +303,9 @@ def _encode(image: Image.Image, fmt: str, options: ProcessingOptions) -> tuple[b
         for quality in qualities:
             buffer = io.BytesIO()
             if fmt == "jpg":
-                output.save(buffer, format="JPEG", quality=quality, optimize=True)
+                output.save(buffer, format="JPEG", quality=quality, optimize=True, **extra)
             else:
-                output.save(buffer, format="WEBP", quality=quality, method=6)
+                output.save(buffer, format="WEBP", quality=quality, method=6, **extra)
             data = buffer.getvalue()
             if options.max_bytes is None or len(data) <= options.max_bytes:
                 break
@@ -264,7 +344,9 @@ class _Rendered:
     is_raw: bool
 
 
-def _render(source: Path, data: bytes, basename: str, variants: Sequence[Variant]) -> _Rendered:
+def _render(
+    source: Path, data: bytes, basename: str, variants: Sequence[Variant], credits: dict[str, bytes] | None = None
+) -> _Rendered:
     is_cr2 = _is_cr2(data, source)
     outputs: list[SidecarOutput] = []
     files: dict[str, bytes] = {}
@@ -274,7 +356,16 @@ def _render(source: Path, data: bytes, basename: str, variants: Sequence[Variant
     with _open(data, is_cr2) as original:
         if getattr(original, "n_frames", 1) > 1:
             messages.append("Only the first frame of the animated source was processed.")
-        oriented = ImageOps.exif_transpose(original)
+        icc = original.info.get("icc_profile")
+        transposed = ImageOps.exif_transpose(original)
+        oriented, output_icc, color_warning = _to_srgb(transposed, icc)
+        if oriented is not transposed:
+            transposed.close()
+        if color_warning:
+            messages.append(color_warning)
+        embedded = dict(credits or {})
+        if output_icc:
+            embedded["icc_profile"] = output_icc
         try:
             for variant in variants:
                 options = variant.options
@@ -282,7 +373,7 @@ def _render(source: Path, data: bytes, basename: str, variants: Sequence[Variant
                 image = _resize(oriented, options)
                 try:
                     for fmt in options.formats:
-                        encoded, quality = _encode(image, fmt, options)
+                        encoded, quality = _encode(image, fmt, options, embedded)
                         filename = f"{stem}.{fmt}"
                         files[filename] = encoded
                         outputs.append(
@@ -388,6 +479,7 @@ class _Plan:
     metadata: Metadata
     variants: list[Variant]
     copy_original: bool
+    embed_credits: bool = False
 
     @property
     def sidecar_path(self) -> Path:
@@ -417,6 +509,7 @@ def _plan(
     copy_original: bool,
     sidecar_dir: str | None,
     access: WriteAccess | None,
+    embed_credits: bool = False,
 ) -> _Plan:
     source = _source(source_path)
     destination = _directory(output_dir, "Output directory")
@@ -432,6 +525,7 @@ def _plan(
         metadata=metadata or Metadata(),
         variants=_variants(options, variants),
         copy_original=copy_original,
+        embed_credits=embed_credits,
     )
     targets = plan.targets()
     if len(set(targets)) != len(targets):
@@ -445,13 +539,20 @@ def _plan(
 
 
 def _execute(plan: _Plan, data: bytes, dry_run: bool) -> dict[str, Any]:
-    rendered = _render(plan.source, data, plan.basename, plan.variants)
+    credits = _credit_metadata(plan.metadata) if plan.embed_credits else None
+    rendered = _render(plan.source, data, plan.basename, plan.variants, credits)
+    if plan.embed_credits and not credits:
+        rendered.warnings.append("embed_credits is enabled, but no credit fields are set; nothing was embedded.")
     original = plan.original_path
     sidecar = Sidecar(
         schema_version=1,
         source=SidecarSource(filename=plan.source.name, sha256=hashlib.sha256(data).hexdigest()),
         metadata=StoredMetadata(**plan.metadata.model_dump()),
-        processing=SidecarProcessing(copy_original=plan.copy_original, variants=_stored_variants(plan.variants)),
+        processing=SidecarProcessing(
+            copy_original=plan.copy_original,
+            embed_credits=plan.embed_credits,
+            variants=_stored_variants(plan.variants),
+        ),
         outputs=rendered.outputs,
         original_copy=original.name if original is not None else None,
         raw_development=RAW_DEVELOPMENT if rendered.is_raw else None,
@@ -484,8 +585,20 @@ def process_image(
     sidecar_dir: str | None = None,
     dry_run: bool = False,
     access: WriteAccess | None = None,
+    embed_credits: bool = False,
 ) -> dict[str, Any]:
-    plan = _plan(source_path, output_dir, basename, metadata, options, variants, copy_original, sidecar_dir, access)
+    plan = _plan(
+        source_path,
+        output_dir,
+        basename,
+        metadata,
+        options,
+        variants,
+        copy_original,
+        sidecar_dir,
+        access,
+        embed_credits,
+    )
     return _execute(plan, _read_source(plan.source), dry_run)
 
 
@@ -524,6 +637,7 @@ def process_batch(
                 defaults.copy_original if job.copy_original is None else job.copy_original,
                 job.sidecar_dir if job.sidecar_dir is not None else defaults.sidecar_dir,
                 access,
+                defaults.embed_credits if job.embed_credits is None else job.embed_credits,
             )
             _probe(plan.source)
             plans.append(plan)
@@ -596,12 +710,16 @@ def update_metadata(
     merged = sidecar.metadata.model_copy(update=updates)
     if changed and not dry_run:
         _commit({path: sidecar.model_copy(update={"metadata": merged, "schema_uri": SCHEMA_URL}).to_json()})
+    messages = []
+    if sidecar.processing.embed_credits and set(changed) & set(CREDIT_FIELDS):
+        messages.append("Credits embedded in the image files are now outdated; call reprocess_image to update them.")
     return {
         "dry_run": dry_run,
         "sidecar": str(path),
         "changed_fields": changed,
         "metadata": merged.model_dump(),
         "missing_metadata": _missing(merged),
+        "warnings": messages,
     }
 
 
@@ -613,6 +731,7 @@ def reprocess_image(
     variants: Sequence[Variant] | None = None,
     dry_run: bool = False,
     access: WriteAccess | None = None,
+    embed_credits: bool | None = None,
 ) -> dict[str, Any]:
     """Regenerate the images of a sidecar from its verified original, replacing only its own outputs."""
     path, sidecar = _load_sidecar(sidecar_path)
@@ -668,12 +787,18 @@ def reprocess_image(
     if any(destination / name in (source, path) for name in new_names):
         raise WorkflowError("An output path refers to the source or the sidecar.")
 
-    rendered = _render(source, data, basename, new_variants)
+    embed = sidecar.processing.embed_credits if embed_credits is None else embed_credits
+    credits = _credit_metadata(sidecar.metadata) if embed else None
+    rendered = _render(source, data, basename, new_variants, credits)
     messages = rendered.warnings + messages
+    if embed and not credits:
+        messages.append("embed_credits is enabled, but no credit fields are set; nothing was embedded.")
     updated = sidecar.model_copy(
         update={
             "schema_uri": SCHEMA_URL,
-            "processing": sidecar.processing.model_copy(update={"variants": _stored_variants(new_variants)}),
+            "processing": sidecar.processing.model_copy(
+                update={"variants": _stored_variants(new_variants), "embed_credits": embed}
+            ),
             "outputs": rendered.outputs,
             "raw_development": RAW_DEVELOPMENT if rendered.is_raw else None,
         }

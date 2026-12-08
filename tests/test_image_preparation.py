@@ -363,6 +363,58 @@ class ReprocessTests(TempDirTestCase):
         self.assertIn("$schema", upgraded)
 
 
+class EmbeddedMetadataTests(TempDirTestCase):
+    def test_color_profile_is_converted_to_srgb_or_ignored_with_warning(self):
+        from PIL import ImageCms
+
+        srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        tagged = self.root / "tagged.jpg"
+        Image.new("RGB", (20, 20), "green").save(tagged, icc_profile=srgb)
+        result = process_image(str(tagged), str(self.output), "tagged")
+        self.assertEqual(result["warnings"], [])
+        for name in ("tagged.jpg", "tagged.webp"):
+            with Image.open(self.output / name) as image:
+                icc = image.info.get("icc_profile")
+                self.assertIsInstance(icc, bytes)
+                assert isinstance(icc, bytes)
+                description = ImageCms.getProfileDescription(ImageCms.ImageCmsProfile(io.BytesIO(icc)))
+                self.assertIn("sRGB", description)
+                self.assertNotIn("xmp", image.info)
+        broken = self.root / "broken.jpg"
+        Image.new("RGB", (20, 20), "green").save(broken, icc_profile=b"not a profile")
+        result = process_image(str(broken), str(self.output), "broken")
+        self.assertTrue(any("color profile" in warning for warning in result["warnings"]))
+        with Image.open(self.output / "broken.jpg") as image:
+            self.assertIsNone(image.info.get("icc_profile"))
+
+    def test_embedded_credits_follow_the_sidecar(self):
+        metadata = Metadata(creator="Jörg Müller", license="CC BY 4.0", attribution="Photo: J. Mueller")
+        process_image(str(self.source), str(self.output), "photo", metadata, copy_original=True, embed_credits=True)
+        with Image.open(self.output / "photo.jpg") as image:
+            xmp = image.info["xmp"].decode("utf-8")
+            exif = image.getexif()
+        self.assertIn("Jörg Müller", xmp)
+        self.assertIn("CC BY 4.0", xmp)
+        self.assertNotIn(ExifTags.Base.Artist, exif)
+        self.assertEqual(exif[ExifTags.Base.Copyright], "Photo: J. Mueller")
+        path = self.output / "photo.json"
+        self.assertTrue(self.sidecar(path)["processing"]["embed_credits"])
+        result = update_metadata(str(path), MetadataUpdate(creator="Jane Doe"))
+        self.assertTrue(any("reprocess_image" in warning for warning in result["warnings"]))
+        self.assertEqual(update_metadata(str(path), MetadataUpdate(title="T"))["warnings"], [])
+        reprocess_image(str(path))
+        with Image.open(self.output / "photo.webp") as image:
+            self.assertIn(b"Jane Doe", image.info["xmp"])
+        self.assertTrue(self.sidecar(path)["processing"]["embed_credits"])
+        reprocess_image(str(path), embed_credits=False)
+        with Image.open(self.output / "photo.webp") as image:
+            self.assertNotIn("xmp", image.info)
+
+    def test_embedding_without_credit_fields_warns(self):
+        result = process_image(str(self.source), str(self.output), "photo", Metadata(title="T"), embed_credits=True)
+        self.assertTrue(any("nothing was embedded" in warning for warning in result["warnings"]))
+
+
 class SchemaTests(TempDirTestCase):
     def test_schema_file_is_current_and_validates_sidecars(self):
         import jsonschema

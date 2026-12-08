@@ -34,8 +34,12 @@ pipeline.
 - **Provenance metadata:** a versioned [JSON sidecar](#sidecar-format) with a
   published JSON Schema; metadata can be updated field by field.
 - **Safety:** writes only inside allowed directories, never overwrites
-  unrelated files, never modifies originals, and strips embedded metadata such
+  unrelated files, never modifies originals, and strips camera metadata such
   as GPS from outputs.
+- **Color management:** embedded ICC profiles (for example Adobe RGB or
+  Display P3) are converted to sRGB.
+- **Embedded credits (opt-in):** creator, license, attribution and source can
+  be written into the images as XMP and EXIF.
 - **Untrusted input:** EXIF values are offered as suggestions only; the server
   never infers a license.
 
@@ -267,6 +271,29 @@ written to `sidecar_dir` if given, otherwise next to the images. Original
 copies keep the source's embedded metadata, including GPS data, and are
 needed by `reprocess_image` unless the source is passed again.
 
+### Embedded metadata
+
+Outputs never contain the source's EXIF data, such as camera details or GPS.
+If the source has an ICC color profile, the image is converted to sRGB and the
+sRGB profile is embedded; sources without a profile are treated as sRGB.
+
+With `embed_credits: true` (`prepare_image`, `prepare_images`), the credit
+fields of the sidecar are also written into every output:
+
+| Sidecar field | XMP | EXIF |
+|---|---|---|
+| `creator` | `dc:creator` | `Artist` |
+| `attribution`, otherwise `license` | `dc:rights` | `Copyright` |
+| `license` | `xmpRights:UsageTerms` | |
+| `license_url` | `xmpRights:WebStatement` | |
+| `attribution` | `photoshop:Credit` | |
+| `source_url` | `dc:source` | |
+
+EXIF fields are written only for ASCII values; XMP always holds the full
+UTF-8 text. The setting is recorded in the sidecar and reused by
+`reprocess_image`. After changing credit fields with `update_metadata`, run
+`reprocess_image` to refresh the embedded values.
+
 ## Sidecar format
 
 ```json
@@ -288,6 +315,7 @@ needed by `reprocess_image` unless the source is passed again.
   },
   "processing": {
     "copy_original": false,
+    "embed_credits": false,
     "variants": [
       { "name": null, "options": { "formats": ["jpg", "webp"], "max_width": 1600, "max_height": 1200, "…": "…" } },
       { "name": "thumb", "options": { "formats": ["webp"], "max_width": 400, "aspect_width": 1, "aspect_height": 1, "…": "…" } }
@@ -323,7 +351,8 @@ The [JSON Schema](https://github.com/stieber-net/image-preparation-mcp/blob/main
 - Sidecars contain the original filename and checksum; original copies may
   contain GPS coordinates and camera data. Keep both out of publicly served
   folders unless you decide otherwise.
-- Output images contain no EXIF, XMP or GPS data.
+- Output images contain no camera EXIF or GPS data. They carry only an sRGB
+  color profile and, with `embed_credits`, the credit fields listed above.
 
 See [SECURITY.md](https://github.com/stieber-net/image-preparation-mcp/blob/main/SECURITY.md) for the threat model and how to report
 vulnerabilities.
@@ -332,9 +361,8 @@ vulnerabilities.
 
 - Crops are always centered; there is no free crop position, graphical crop
   selection or preview yet.
-- No color adjustments or filters. Embedded ICC profiles are not converted or
-  carried over, so sources in color spaces other than sRGB may change in
-  appearance.
+- No color adjustments or filters. Output is always sRGB; colors outside the
+  sRGB gamut are clipped.
 - RAW support is limited to Canon CR2 and develops with camera white balance
   and automatic brightness.
 - The server only produces files and metadata; integrating images into pages
