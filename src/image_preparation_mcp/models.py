@@ -16,7 +16,7 @@ SCHEMA_URL = "https://raw.githubusercontent.com/stieber-net/image-preparation-mc
 REQUIRED_METADATA = ("creator", "license", "attribution")
 VARIANT_NAME_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,39}$"
 
-ImageFormat = Literal["jpg", "webp"]
+ImageFormat = Literal["jpg", "webp", "svg"]
 
 
 class WorkflowError(ValueError):
@@ -57,6 +57,23 @@ class MetadataUpdate(BaseModel):
     notes: str | None = Field(default=None, max_length=4000)
 
 
+class Crop(BaseModel):
+    """Normalized rectangle in the EXIF-oriented source image."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    left: float = Field(ge=0, le=1)
+    top: float = Field(ge=0, le=1)
+    width: float = Field(gt=0, le=1)
+    height: float = Field(gt=0, le=1)
+
+    @model_validator(mode="after")
+    def _check_bounds(self) -> Crop:
+        if self.left + self.width > 1 or self.top + self.height > 1:
+            raise ValueError("The crop rectangle must fit within the source image.")
+        return self
+
+
 class ProcessingOptions(BaseModel):
     """Output settings of one variant. Images are never upscaled."""
 
@@ -65,12 +82,20 @@ class ProcessingOptions(BaseModel):
     formats: list[ImageFormat] = Field(default_factory=lambda: ["jpg", "webp"], min_length=1, max_length=2)
     max_width: int = Field(default=1600, ge=1, le=20000)
     max_height: int = Field(default=1200, ge=1, le=20000)
+    crop: Crop | None = Field(default=None, description="Normalized crop rectangle in the EXIF-oriented source.")
     aspect_width: int | None = Field(
         default=None, ge=1, le=10000, description="With aspect_height: crop centrally to this aspect ratio."
     )
     aspect_height: int | None = Field(default=None, ge=1, le=10000)
     quality: int = Field(default=85, ge=40, le=100, description="Starting quality; lowered to reach max_bytes.")
+    min_quality: int = Field(default=40, ge=40, le=100, description="Lowest quality tried before optional downscaling.")
     max_bytes: int | None = Field(default=None, ge=1, le=MAX_SOURCE_BYTES, description="Target size per file.")
+    downscale_to_max_bytes: bool = Field(
+        default=False, description="Allow dimensions to shrink when max_bytes is still exceeded at min_quality."
+    )
+    min_scale: float = Field(
+        default=0.5, gt=0, le=1, description="Smallest allowed scale when downscaling for max_bytes."
+    )
     jpeg_background: str = Field(
         default="#ffffff", pattern=r"^#[0-9a-fA-F]{6}$", description="JPEG background for transparent images."
     )
@@ -79,8 +104,14 @@ class ProcessingOptions(BaseModel):
     def _check(self) -> ProcessingOptions:
         if len(set(self.formats)) != len(self.formats):
             raise ValueError("Formats must be unique.")
+        if "svg" in self.formats and len(self.formats) > 1:
+            raise ValueError("SVG cannot be combined with raster output formats.")
         if (self.aspect_width is None) != (self.aspect_height is None):
             raise ValueError("Both aspect_width and aspect_height must be provided together.")
+        if self.crop is not None and self.aspect_width is not None:
+            raise ValueError("crop cannot be combined with aspect_width/aspect_height.")
+        if self.min_quality > self.quality:
+            raise ValueError("min_quality cannot be greater than quality.")
         return self
 
 
@@ -158,16 +189,26 @@ class SidecarProcessing(BaseModel):
     variants: list[StoredVariant] = Field(min_length=1, max_length=MAX_VARIANTS)
 
 
-class SidecarOutput(BaseModel):
+class SidecarOutputBase(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     filename: str
     variant: str | None = Field(default=None, description="Variant name; null for the unnamed variant.")
-    format: ImageFormat
+    bytes: int = Field(ge=1)
+
+
+class RasterSidecarOutput(SidecarOutputBase):
+    format: Literal["jpg", "webp"]
     width: int = Field(ge=1)
     height: int = Field(ge=1)
-    bytes: int = Field(ge=1)
     quality: int = Field(ge=1, le=100)
+
+
+class SVGSidecarOutput(SidecarOutputBase):
+    format: Literal["svg"]
+
+
+SidecarOutput = RasterSidecarOutput | SVGSidecarOutput
 
 
 class RawDevelopment(BaseModel):

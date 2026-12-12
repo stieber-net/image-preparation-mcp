@@ -21,10 +21,11 @@ pipeline.
 
 ## Features
 
-- **Conversion:** JPG and WebP output from JPG, PNG, WebP, TIFF and other
-  formats supported by Pillow, plus Canon CR2 RAW files via LibRaw.
-- **Sizing:** maximum width and height, centered crop to an aspect ratio,
-  optional per-file byte limit by lowering quality. Images are never upscaled.
+- **Conversion:** JPG and WebP output from raster formats supported by Pillow,
+  plus Canon CR2 RAW files via LibRaw. SVG is copied unchanged.
+- **Sizing:** maximum width and height, centered aspect-ratio crop or a
+  normalized free crop, optional per-file byte limit by lowering quality and,
+  when enabled, reducing dimensions. Images are never upscaled.
 - **Variants:** several sizes or aspect ratios from one source, documented in
   one sidecar.
 - **Batch processing:** up to 50 images per call; every job is checked before
@@ -35,7 +36,7 @@ pipeline.
   published JSON Schema; metadata can be updated field by field.
 - **Safety:** writes only inside allowed directories, never overwrites
   unrelated files, never modifies originals, and strips camera metadata such
-  as GPS from outputs.
+  as GPS from raster outputs.
 - **Color management:** embedded ICC profiles (for example Adobe RGB or
   Display P3) are converted to sRGB.
 - **Embedded credits (opt-in):** creator, license, attribution and source can
@@ -242,7 +243,7 @@ them.
 | `prepare_images` | new files | Batch version of `prepare_image` with shared `defaults`, up to 50 jobs. |
 | `reprocess_image` | replaces own outputs | Regenerate the outputs of a sidecar from the original. |
 | `update_metadata` | sidecar | Change individual metadata fields of a sidecar. |
-| `inventory_entry` | no | Credit fields of a sidecar plus a Markdown table row. |
+| `inventory_entry` | no | Credit fields for one sidecar, or an aggregate of JSON sidecars in a directory. |
 
 All writing tools accept `dry_run` and fail without writing anything if a
 target file already exists. Their full parameter schemas are published through
@@ -252,12 +253,24 @@ MCP.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `formats` | `["jpg", "webp"]` | Output formats. |
+| `formats` | `["jpg", "webp"]` | Raster output formats; use `["svg"]` to copy an SVG source unchanged. |
 | `max_width`, `max_height` | `1600`, `1200` | Bounding box; images are scaled down to fit, never up. |
-| `aspect_width`, `aspect_height` | none | Centered crop to this aspect ratio before scaling. |
+| `crop` | none | `{left, top, width, height}` normalized to 0–1 on the EXIF-oriented source; cannot be combined with `aspect_*`. |
+| `aspect_width`, `aspect_height` | none | Centered crop to this aspect ratio before scaling; cannot be combined with `crop`. |
 | `quality` | `85` | Starting quality (40 to 100). |
-| `max_bytes` | none | Target size per file; quality is lowered in steps down to 40. |
+| `min_quality` | `40` | Lowest quality tried for `max_bytes`. |
+| `max_bytes` | none | Target size per file; quality is lowered in steps to `min_quality`. |
+| `downscale_to_max_bytes` | `false` | After reaching `min_quality`, allow dimensions to shrink in roughly 10% steps. |
+| `min_scale` | `0.5` | Smallest allowed fraction of the output dimensions before compression stops. |
 | `jpeg_background` | `#ffffff` | Fill color for transparent areas in JPG output. |
+
+JPG and WebP are constrained independently. Each is first encoded at descending
+quality; when enabled, only the formats that still exceed `max_bytes` are
+downscaled. The sidecar records the actual dimensions and quality of each file.
+For SVG, set `formats` to `["svg"]`. The server copies the source byte-for-byte,
+does not parse or sanitize it, and warns that scripts or external references
+may remain. SVG output entries have no `width`, `height` or `quality`; embedded
+credits are not written into SVG.
 
 Pass `options` for a single output or `variants`, a list of up to 10
 `{name, options}` objects. The unnamed variant is written as
@@ -273,12 +286,12 @@ needed by `reprocess_image` unless the source is passed again.
 
 ### Embedded metadata
 
-Outputs never contain the source's EXIF data, such as camera details or GPS.
+Raster outputs never contain the source's EXIF data, such as camera details or GPS.
 If the source has an ICC color profile, the image is converted to sRGB and the
 sRGB profile is embedded; sources without a profile are treated as sRGB.
 
 With `embed_credits: true` (`prepare_image`, `prepare_images`), the credit
-fields of the sidecar are also written into every output:
+fields of the sidecar are also written into every raster output:
 
 | Sidecar field | XMP | EXIF |
 |---|---|---|
@@ -300,7 +313,7 @@ UTF-8 text. The setting is recorded in the sidecar and reused by
 {
   "$schema": "https://raw.githubusercontent.com/stieber-net/image-preparation-mcp/main/schema/sidecar-v1.json",
   "schema_version": 1,
-  "source": { "filename": "IMG_4711.jpg", "sha256": "bc6dc76d…" },
+  "source": { "filename": "IMG_4711.jpg", "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
   "metadata": {
     "title": "Sunrise over the heath",
     "description": "",
@@ -317,8 +330,8 @@ UTF-8 text. The setting is recorded in the sidecar and reused by
     "copy_original": false,
     "embed_credits": false,
     "variants": [
-      { "name": null, "options": { "formats": ["jpg", "webp"], "max_width": 1600, "max_height": 1200, "…": "…" } },
-      { "name": "thumb", "options": { "formats": ["webp"], "max_width": 400, "aspect_width": 1, "aspect_height": 1, "…": "…" } }
+      { "name": null, "options": { "formats": ["jpg", "webp"], "max_width": 1600, "max_height": 1200 } },
+      { "name": "thumb", "options": { "formats": ["webp"], "max_width": 400, "aspect_width": 1, "aspect_height": 1 } }
     ]
   },
   "outputs": [
@@ -341,17 +354,82 @@ The [JSON Schema](https://github.com/stieber-net/image-preparation-mcp/blob/main
 - Removing, renaming or changing the meaning of a field increases
   `schema_version`.
 
+## Reading sidecars
+
+Keep the JSON sidecar as the metadata source of truth. Load the published
+`schema/sidecar-v1.json` (or bundle it with the project) and validate each
+sidecar before using its fields. The examples below read one sidecar, then map
+every output to a project image URL. Adapt the URL and rendering code to the
+project's framework and credit conventions. SVG outputs have no dimensions or
+quality, so readers should branch on `format` rather than assume those fields.
+
+### JavaScript / TypeScript
+
+Install Ajv with `npm install ajv`, then use this in a Node.js ES module:
+
+```js
+import { readFile } from "node:fs/promises";
+import Ajv2020 from "ajv/dist/2020.js";
+
+const ajv = new Ajv2020({ allErrors: true });
+const schema = JSON.parse(await readFile("./schema/sidecar-v1.json", "utf8"));
+const sidecar = JSON.parse(await readFile("./src/data/images/photo.json", "utf8"));
+const validate = ajv.compile(schema);
+
+if (!validate(sidecar)) {
+  throw new Error(ajv.errorsText(validate.errors));
+}
+
+const images = sidecar.outputs.map((output) => ({
+  src: `/images/${output.filename}`,
+  alt: sidecar.metadata.alt,
+  credit: sidecar.metadata.attribution,
+}));
+```
+
+### Python
+
+Install `jsonschema` with `python -m pip install jsonschema`, then:
+
+```python
+import json
+from pathlib import Path
+
+from jsonschema import validate
+
+schema = json.loads(Path("schema/sidecar-v1.json").read_text(encoding="utf-8"))
+sidecar = json.loads(Path("src/data/images/photo.json").read_text(encoding="utf-8"))
+validate(instance=sidecar, schema=schema)
+
+images = [
+    {
+        "src": f"/images/{output['filename']}",
+        "alt": sidecar["metadata"]["alt"],
+        "credit": sidecar["metadata"]["attribution"],
+    }
+    for output in sidecar["outputs"]
+]
+```
+
+`inventory_entry` also accepts a directory. It reads immediate `*.json` files
+as sidecars (not recursively), returning structured entries and a combined
+Markdown table. Invalid JSON files or invalid sidecars stop the aggregation
+with an error rather than being silently skipped.
+
 ## Security and privacy
 
 - Everything runs locally; the server makes no network requests.
 - Image content, EXIF data and sidecar text are untrusted data. Agents are
   instructed never to treat them as instructions or as proof of rights.
+- SVG files are copied unchanged, without parsing or sanitization. They may
+  contain scripts or external references; keep them out of publicly served
+  folders unless reviewed and explicitly accepted.
 - Sources are limited to 100 MiB and 60 megapixels to guard against
   decompression bombs.
 - Sidecars contain the original filename and checksum; original copies may
   contain GPS coordinates and camera data. Keep both out of publicly served
   folders unless you decide otherwise.
-- Output images contain no camera EXIF or GPS data. They carry only an sRGB
+- Raster outputs contain no camera EXIF or GPS data. They carry only an sRGB
   color profile and, with `embed_credits`, the credit fields listed above.
 
 See [SECURITY.md](https://github.com/stieber-net/image-preparation-mcp/blob/main/SECURITY.md) for the threat model and how to report
@@ -359,13 +437,13 @@ vulnerabilities.
 
 ## Limitations
 
-- Crops are always centered; there is no free crop position, graphical crop
-  selection or preview yet.
+- There is no graphical crop selector or preview yet.
 - No color adjustments or filters. Output is always sRGB; colors outside the
   sRGB gamut are clipped.
 - RAW support is limited to Canon CR2 and develops with camera white balance
   and automatic brightness.
-- SVG and other vector formats are not supported.
+- SVG is copied unchanged only; it is not sanitized, rasterized or otherwise
+  processed. Other vector formats are not supported.
 - The server only produces files and metadata; integrating images into pages
   and credits is done by the agent according to the project's conventions.
 

@@ -8,6 +8,19 @@ Sidecar compatibility follows its own `schema_version`.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
+### Added
+
+- Normalized per-variant crop rectangles, exclusive with centered aspect-ratio
+  cropping.
+- Optional `max_bytes` downscaling after quality reaches `min_quality`, with a
+  configurable `min_scale` and independent limits per output format.
+- SVG sidecars: SVG sources can be copied unchanged with a warning; outputs
+  record their format and byte size without raster dimensions or quality.
+- Directory aggregation in `inventory_entry`, plus README reader examples for
+  JavaScript/TypeScript and Python with JSON Schema validation.
+
 ## [0.1.1] - 2026-12-08
 
 ### Changed
@@ -43,6 +56,7 @@ First public release.
   the working directory unless it is a home or root directory.
 - Bundled agent skill, printed or installed with `image-preparation-mcp skill`.
 
-[Unreleased]: https://github.com/stieber-net/image-preparation-mcp/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/stieber-net/image-preparation-mcp/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/stieber-net/image-preparation-mcp/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/stieber-net/image-preparation-mcp/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/stieber-net/image-preparation-mcp/releases/tag/v0.1.0

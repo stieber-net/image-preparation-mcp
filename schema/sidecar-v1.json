@@ -2,6 +2,105 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/stieber-net/image-preparation-mcp/main/schema/sidecar-v1.json",
   "$defs": {
+    "Crop": {
+      "additionalProperties": false,
+      "description": "Normalized rectangle in the EXIF-oriented source image.",
+      "properties": {
+        "left": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Left",
+          "type": "number"
+        },
+        "top": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Top",
+          "type": "number"
+        },
+        "width": {
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "title": "Width",
+          "type": "number"
+        },
+        "height": {
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "title": "Height",
+          "type": "number"
+        }
+      },
+      "required": [
+        "left",
+        "top",
+        "width",
+        "height"
+      ],
+      "title": "Crop",
+      "type": "object"
+    },
+    "RasterSidecarOutput": {
+      "additionalProperties": true,
+      "properties": {
+        "filename": {
+          "title": "Filename",
+          "type": "string"
+        },
+        "variant": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Variant name; null for the unnamed variant.",
+          "title": "Variant"
+        },
+        "bytes": {
+          "minimum": 1,
+          "title": "Bytes",
+          "type": "integer"
+        },
+        "format": {
+          "enum": [
+            "jpg",
+            "webp"
+          ],
+          "title": "Format",
+          "type": "string"
+        },
+        "width": {
+          "minimum": 1,
+          "title": "Width",
+          "type": "integer"
+        },
+        "height": {
+          "minimum": 1,
+          "title": "Height",
+          "type": "integer"
+        },
+        "quality": {
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Quality",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "filename",
+        "bytes",
+        "format",
+        "width",
+        "height",
+        "quality"
+      ],
+      "title": "RasterSidecarOutput",
+      "type": "object"
+    },
     "RawDevelopment": {
       "additionalProperties": true,
       "properties": {
@@ -31,7 +130,7 @@
       "title": "RawDevelopment",
       "type": "object"
     },
-    "SidecarOutput": {
+    "SVGSidecarOutput": {
       "additionalProperties": true,
       "properties": {
         "filename": {
@@ -51,45 +150,23 @@
           "description": "Variant name; null for the unnamed variant.",
           "title": "Variant"
         },
-        "format": {
-          "enum": [
-            "jpg",
-            "webp"
-          ],
-          "title": "Format",
-          "type": "string"
-        },
-        "width": {
-          "minimum": 1,
-          "title": "Width",
-          "type": "integer"
-        },
-        "height": {
-          "minimum": 1,
-          "title": "Height",
-          "type": "integer"
-        },
         "bytes": {
           "minimum": 1,
           "title": "Bytes",
           "type": "integer"
         },
-        "quality": {
-          "maximum": 100,
-          "minimum": 1,
-          "title": "Quality",
-          "type": "integer"
+        "format": {
+          "const": "svg",
+          "title": "Format",
+          "type": "string"
         }
       },
       "required": [
         "filename",
-        "format",
-        "width",
-        "height",
         "bytes",
-        "quality"
+        "format"
       ],
-      "title": "SidecarOutput",
+      "title": "SVGSidecarOutput",
       "type": "object"
     },
     "SidecarProcessing": {
@@ -220,7 +297,8 @@
           "items": {
             "enum": [
               "jpg",
-              "webp"
+              "webp",
+              "svg"
             ],
             "type": "string"
           },
@@ -242,6 +320,18 @@
           "minimum": 1,
           "title": "Max Height",
           "type": "integer"
+        },
+        "crop": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Crop"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Normalized crop rectangle in the EXIF-oriented source."
         },
         "aspect_width": {
           "anyOf": [
@@ -280,6 +370,14 @@
           "title": "Quality",
           "type": "integer"
         },
+        "min_quality": {
+          "default": 40,
+          "description": "Lowest quality tried before optional downscaling.",
+          "maximum": 100,
+          "minimum": 40,
+          "title": "Min Quality",
+          "type": "integer"
+        },
         "max_bytes": {
           "anyOf": [
             {
@@ -294,6 +392,20 @@
           "default": null,
           "description": "Target size per file.",
           "title": "Max Bytes"
+        },
+        "downscale_to_max_bytes": {
+          "default": false,
+          "description": "Allow dimensions to shrink when max_bytes is still exceeded at min_quality.",
+          "title": "Downscale To Max Bytes",
+          "type": "boolean"
+        },
+        "min_scale": {
+          "default": 0.5,
+          "description": "Smallest allowed scale when downscaling for max_bytes.",
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "title": "Min Scale",
+          "type": "number"
         },
         "jpeg_background": {
           "default": "#ffffff",
@@ -364,7 +476,14 @@
     },
     "outputs": {
       "items": {
-        "$ref": "#/$defs/SidecarOutput"
+        "anyOf": [
+          {
+            "$ref": "#/$defs/RasterSidecarOutput"
+          },
+          {
+            "$ref": "#/$defs/SVGSidecarOutput"
+          }
+        ]
       },
       "title": "Outputs",
       "type": "array"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import uuid
@@ -31,6 +32,7 @@ from .models import (
     Metadata,
     MetadataUpdate,
     ProcessingOptions,
+    RasterSidecarOutput,
     RawDevelopment,
     Sidecar,
     SidecarOutput,
@@ -39,6 +41,7 @@ from .models import (
     StoredMetadata,
     StoredOptions,
     StoredVariant,
+    SVGSidecarOutput,
     Variant,
     WorkflowError,
 )
@@ -81,6 +84,10 @@ def _is_cr2(data: bytes, source: Path) -> bool:
     return source.suffix.lower() == ".cr2" or (data[:4] in (b"II*\x00", b"MM\x00*") and data[8:10] == b"CR")
 
 
+def _is_svg(source: Path) -> bool:
+    return source.suffix.lower() == ".svg"
+
+
 def _open_cr2(data: bytes) -> Image.Image:
     try:
         with rawpy.imread(io.BytesIO(data)) as raw:
@@ -115,6 +122,10 @@ def _open(data: bytes, is_cr2: bool = False) -> Image.Image:
 
 def _probe(source: Path) -> None:
     """Cheap readability check that does not decode pixel data."""
+    if _is_svg(source):
+        if source.stat().st_size == 0:
+            raise WorkflowError("SVG source is empty.")
+        return
     with source.open("rb") as stream:
         header = stream.read(16)
     if _is_cr2(header, source):
@@ -148,6 +159,21 @@ def _exif_suggestions(exif: Image.Exif) -> dict[str, str]:
 
 def inspect_image(source_path: str) -> dict[str, Any]:
     source = _source(source_path)
+    if _is_svg(source):
+        if source.stat().st_size == 0:
+            raise WorkflowError("SVG source is empty.")
+        return {
+            "filename": source.name,
+            "format": "SVG",
+            "width": None,
+            "height": None,
+            "has_transparency": None,
+            "frames": None,
+            "exif_suggestions": {"creator": "", "copyright": "", "date_taken": ""},
+            "note": (
+                "SVG content is not parsed or sanitized; scripts and external references, if present, remain unchanged."
+            ),
+        }
     data = _read_source(source)
     is_cr2 = _is_cr2(data, source)
     with _open(data, is_cr2) as image:
@@ -193,7 +219,14 @@ def _name(value: str, label: str = "Output basename") -> str:
 
 
 def _resize(image: Image.Image, options: ProcessingOptions) -> Image.Image:
-    if options.aspect_width is not None and options.aspect_height is not None:
+    if options.crop is not None:
+        crop = options.crop
+        left = math.floor(crop.left * image.width)
+        top = math.floor(crop.top * image.height)
+        right = math.ceil((crop.left + crop.width) * image.width)
+        bottom = math.ceil((crop.top + crop.height) * image.height)
+        result = image.crop((left, top, right, bottom))
+    elif options.aspect_width is not None and options.aspect_height is not None:
         target_ratio = options.aspect_width / options.aspect_height
         if image.width / image.height > target_ratio:
             width = max(1, round(image.height * target_ratio))
@@ -296,16 +329,18 @@ def _encode(
         output = image
     extra = embedded or {}
     try:
-        qualities = list(range(options.quality, 39, -5))
-        if qualities[-1] != 40:
-            qualities.append(40)
+        qualities = list(range(options.quality, options.min_quality - 1, -5))
+        if qualities[-1] != options.min_quality:
+            qualities.append(options.min_quality)
         data, quality = b"", options.quality
         for quality in qualities:
             buffer = io.BytesIO()
             if fmt == "jpg":
                 output.save(buffer, format="JPEG", quality=quality, optimize=True, **extra)
-            else:
+            elif fmt == "webp":
                 output.save(buffer, format="WEBP", quality=quality, method=6, **extra)
+            else:
+                raise WorkflowError(f"Unsupported raster format: {fmt}.")
             data = buffer.getvalue()
             if options.max_bytes is None or len(data) <= options.max_bytes:
                 break
@@ -313,6 +348,37 @@ def _encode(
     finally:
         if output is not image:
             output.close()
+
+
+def _encode_with_limits(
+    image: Image.Image, fmt: str, options: ProcessingOptions, embedded: dict[str, bytes] | None = None
+) -> tuple[bytes, int, int, int]:
+    data, quality = _encode(image, fmt, options, embedded)
+    width, height = image.size
+    if (
+        options.max_bytes is None
+        or len(data) <= options.max_bytes
+        or not options.downscale_to_max_bytes
+        or options.min_scale == 1
+    ):
+        return data, quality, width, height
+
+    scale = 1.0
+    while scale > options.min_scale:
+        scale = max(options.min_scale, scale * 0.9)
+        scaled_width = max(1, round(image.width * scale))
+        scaled_height = max(1, round(image.height * scale))
+        if (scaled_width, scaled_height) == (width, height):
+            continue
+        candidate = image.resize((scaled_width, scaled_height), Image.Resampling.LANCZOS)
+        try:
+            candidate_data, candidate_quality = _encode(candidate, fmt, options, embedded)
+        finally:
+            candidate.close()
+        data, quality, width, height = candidate_data, candidate_quality, scaled_width, scaled_height
+        if len(data) <= options.max_bytes:
+            break
+    return data, quality, width, height
 
 
 def _variants(options: ProcessingOptions | None, variants: Sequence[Variant] | None) -> list[Variant]:
@@ -347,6 +413,29 @@ class _Rendered:
 def _render(
     source: Path, data: bytes, basename: str, variants: Sequence[Variant], credits: dict[str, bytes] | None = None
 ) -> _Rendered:
+    if _is_svg(source):
+        if not data:
+            raise WorkflowError("SVG source is empty.")
+        if any(variant.options.formats != ["svg"] for variant in variants):
+            raise WorkflowError("SVG sources require formats=['svg']; the source is copied unchanged.")
+        outputs: list[SidecarOutput] = []
+        files: dict[str, bytes] = {}
+        messages = [
+            "SVG copied unchanged; raster sizing, cropping, compression and color management are not applied. "
+            "It is not sanitized, so scripts and external references, if present, remain in the output."
+        ]
+        if credits is not None:
+            messages.append("Embedded credits are not added to SVG; use the JSON sidecar metadata.")
+        for variant in variants:
+            stem = basename if variant.name is None else f"{basename}-{variant.name}"
+            filename = f"{stem}.svg"
+            files[filename] = data
+            outputs.append(SVGSidecarOutput(filename=filename, variant=variant.name, format="svg", bytes=len(data)))
+        return _Rendered(outputs, files, messages, False)
+
+    if any("svg" in variant.options.formats for variant in variants):
+        raise WorkflowError("SVG output is supported only when the source file has an .svg extension.")
+
     is_cr2 = _is_cr2(data, source)
     outputs: list[SidecarOutput] = []
     files: dict[str, bytes] = {}
@@ -373,22 +462,27 @@ def _render(
                 image = _resize(oriented, options)
                 try:
                     for fmt in options.formats:
-                        encoded, quality = _encode(image, fmt, options, embedded)
+                        if fmt == "svg":
+                            raise WorkflowError(
+                                "SVG output is supported only when the source file has an .svg extension."
+                            )
+                        encoded, quality, width, height = _encode_with_limits(image, fmt, options, embedded)
                         filename = f"{stem}.{fmt}"
                         files[filename] = encoded
                         outputs.append(
-                            SidecarOutput(
+                            RasterSidecarOutput(
                                 filename=filename,
                                 variant=variant.name,
                                 format=fmt,
-                                width=image.width,
-                                height=image.height,
+                                width=width,
+                                height=height,
                                 bytes=len(encoded),
                                 quality=quality,
                             )
                         )
                         if options.max_bytes is not None and len(encoded) > options.max_bytes:
-                            messages.append(f"{filename}: size limit not reached at minimum quality.")
+                            suffix = " and minimum scale" if options.downscale_to_max_bytes else ""
+                            messages.append(f"{filename}: size limit not reached at minimum quality{suffix}.")
                     if image.mode == "RGBA" and "jpg" in options.formats:
                         messages.append(f"{stem}.jpg: transparency was replaced with {options.jpeg_background}.")
                 finally:
@@ -527,6 +621,11 @@ def _plan(
         copy_original=copy_original,
         embed_credits=embed_credits,
     )
+    for variant in plan.variants:
+        if _is_svg(source) and variant.options.formats != ["svg"]:
+            raise WorkflowError("SVG sources require formats=['svg']; the source is copied unchanged.")
+        if not _is_svg(source) and "svg" in variant.options.formats:
+            raise WorkflowError("SVG output is supported only when the source file has an .svg extension.")
     targets = plan.targets()
     if len(set(targets)) != len(targets):
         raise WorkflowError("Two outputs would have the same filename.")
@@ -541,7 +640,7 @@ def _plan(
 def _execute(plan: _Plan, data: bytes, dry_run: bool) -> dict[str, Any]:
     credits = _credit_metadata(plan.metadata) if plan.embed_credits else None
     rendered = _render(plan.source, data, plan.basename, plan.variants, credits)
-    if plan.embed_credits and not credits:
+    if plan.embed_credits and not credits and not _is_svg(plan.source):
         rendered.warnings.append("embed_credits is enabled, but no credit fields are set; nothing was embedded.")
     original = plan.original_path
     sidecar = Sidecar(
@@ -550,7 +649,7 @@ def _execute(plan: _Plan, data: bytes, dry_run: bool) -> dict[str, Any]:
         metadata=StoredMetadata(**plan.metadata.model_dump()),
         processing=SidecarProcessing(
             copy_original=plan.copy_original,
-            embed_credits=plan.embed_credits,
+            embed_credits=plan.embed_credits and not _is_svg(plan.source),
             variants=_stored_variants(plan.variants),
         ),
         outputs=rendered.outputs,
@@ -787,10 +886,13 @@ def reprocess_image(
     if any(destination / name in (source, path) for name in new_names):
         raise WorkflowError("An output path refers to the source or the sidecar.")
 
-    embed = sidecar.processing.embed_credits if embed_credits is None else embed_credits
+    requested_embed = sidecar.processing.embed_credits if embed_credits is None else embed_credits
+    embed = requested_embed and not _is_svg(source)
     credits = _credit_metadata(sidecar.metadata) if embed else None
     rendered = _render(source, data, basename, new_variants, credits)
     messages = rendered.warnings + messages
+    if requested_embed and not embed:
+        messages.append("Embedded credits are not added to SVG; use the JSON sidecar metadata.")
     if embed and not credits:
         messages.append("embed_credits is enabled, but no credit fields are set; nothing was embedded.")
     updated = sidecar.model_copy(
@@ -822,8 +924,8 @@ def reprocess_image(
     }
 
 
-def inventory_entry(sidecar_path: str) -> dict[str, Any]:
-    path, sidecar = _load_sidecar(sidecar_path)
+def _inventory_entry_for_sidecar(path: Path) -> dict[str, Any]:
+    path, sidecar = _load_sidecar(str(path))
     metadata = sidecar.metadata
 
     def cell(value: str) -> str:
@@ -844,4 +946,27 @@ def inventory_entry(sidecar_path: str) -> dict[str, Any]:
         "missing_metadata": _missing(metadata),
         "markdown_header": INVENTORY_HEADER,
         "markdown_row": "| " + " | ".join(cell(value) for value in values) + " |",
+    }
+
+
+def inventory_entry(sidecar_path: str) -> dict[str, Any]:
+    path = Path(sidecar_path)
+    if not path.is_absolute():
+        raise WorkflowError("Sidecar path must be absolute.")
+    path = path.resolve(strict=True)
+    if not path.is_dir():
+        return _inventory_entry_for_sidecar(path)
+
+    entries = [
+        _inventory_entry_for_sidecar(sidecar)
+        for sidecar in sorted(path.glob("*.json"), key=lambda item: item.name.casefold())
+    ]
+    rows = [entry["markdown_row"] for entry in entries]
+    return {
+        "directory": str(path),
+        "count": len(entries),
+        "entries": entries,
+        "markdown_header": INVENTORY_HEADER,
+        "markdown_rows": rows,
+        "markdown_table": "\n".join([INVENTORY_HEADER, *rows]),
     }

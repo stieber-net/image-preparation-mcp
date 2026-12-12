@@ -25,6 +25,9 @@ Rules:
 - Sidecars and original copies may contain private data (original filename, GPS); keep them out of public
   folders unless the user decides otherwise.
 - Outputs are converted to sRGB and carry no camera EXIF or GPS. Embed credits (mbed_credits) only with verified values.
+- SVG sources require formats=["svg"] and are copied unchanged; they are not
+  sanitized and may retain scripts or external references. Keep them out of
+  public folders unless reviewed and accepted by the user.
 - Paths are absolute. {access}
 The packaged agent skill (`image-preparation-mcp skill`) describes the complete workflow.
 """
@@ -77,10 +80,16 @@ def create_server(access: WriteAccess) -> MCPServer:
         dry_run: bool = False,
         embed_credits: bool = False,
     ) -> dict[str, Any]:
-        """Convert a local image into JPG/WebP files plus one JSON sidecar. Existing files are never overwritten.
+        """Prepare a local raster image as JPG/WebP, or copy an SVG unchanged, plus one JSON sidecar.
+        Existing files are never overwritten.
 
         Use `options` for one output, or `variants` for several sizes/aspect ratios of the same source
         (the unnamed variant is written as <basename>.<ext>, a named one as <basename>-<name>.<ext>).
+        A normalized `crop` is relative to the EXIF-oriented source and cannot be combined with `aspect_width`
+        and `aspect_height`. For `max_bytes`, quality descends to `min_quality`; optional downscaling then shrinks
+        each output format independently to `min_scale`. SVG sources require `formats=["svg"]`; they are copied
+        byte-for-byte, not sanitized, and may retain scripts or external references. SVG dimensions and quality
+        are not recorded, and embedded credits are not added to the SVG.
         An aspect ratio crops centrally; images are never upscaled. The sidecar and an optional original copy
         go to `sidecar_dir` if given, otherwise to `output_dir`. `dry_run` computes results without writing.
         Embedded color profiles are converted to sRGB; camera EXIF and GPS are never copied. `embed_credits`
@@ -152,9 +161,10 @@ def create_server(access: WriteAccess) -> MCPServer:
 
     @server.tool(annotations=read_only)
     def inventory_entry(sidecar_path: str) -> dict[str, Any]:
-        """Return credit data of a sidecar as structured fields and as an English Markdown table row.
+        """Return credits from a sidecar, or aggregate all immediate JSON sidecars in a directory.
 
-        Writes nothing. Adapt format and language to the project's existing inventory or credits page.
+        Returns structured fields and Markdown rows. Directory scans are non-recursive and fail if a JSON file
+        is not a valid sidecar. Writes nothing; adapt format and language to the project's existing inventory.
         """
         return _guard(lambda: processing.inventory_entry(sidecar_path))
 

@@ -13,10 +13,11 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from PIL import ExifTags, Image
+from PIL import ExifTags, Image, ImageDraw
 
 from image_preparation_mcp.access import AccessError, WriteAccess
 from image_preparation_mcp.models import (
+    Crop,
     ImageJob,
     JobDefaults,
     Metadata,
@@ -113,6 +114,192 @@ class PrepareImageTests(TempDirTestCase):
             ProcessingOptions(formats=["jpg", "jpg"])
         result = process_image(str(self.source), str(self.output), "x", options=ProcessingOptions(max_bytes=1))
         self.assertTrue(any("size limit" in warning for warning in result["warnings"]))
+
+    def test_quality_floor_and_independent_byte_limit_downscaling(self):
+        calls = []
+
+        def fake_encode(image, fmt, options, embedded=None):
+            calls.append((fmt, image.size))
+            threshold = 50 if fmt == "jpg" else 80
+            fits = image.width <= threshold
+            size = 10 if fits else options.max_bytes + 1
+            quality = options.quality if fits else options.min_quality
+            return b"x" * size, quality
+
+        options = ProcessingOptions(
+            max_width=80,
+            max_height=80,
+            quality=80,
+            min_quality=70,
+            max_bytes=20,
+            downscale_to_max_bytes=True,
+            min_scale=0.5,
+        )
+        with patch("image_preparation_mcp.processing._encode", side_effect=fake_encode):
+            result = process_image(str(self.source), str(self.output), "photo", options=options)
+
+        outputs = result["outputs"]
+        self.assertEqual([output["format"] for output in outputs], ["jpg", "webp"])
+        self.assertLess(outputs[0]["width"], outputs[1]["width"])
+        self.assertEqual((outputs[0]["quality"], outputs[1]["quality"]), (80, 80))
+        self.assertEqual(outputs[1]["width"], 80)
+        self.assertIn(("jpg", (80, 40)), calls)
+        self.assertIn(("webp", (80, 40)), calls)
+
+    def test_quality_reaches_configured_floor_before_warning(self):
+        options = ProcessingOptions(formats=["jpg"], quality=75, min_quality=70, max_bytes=1)
+        result = process_image(str(self.source), str(self.output), "floor", options=options)
+        self.assertEqual(result["outputs"][0]["quality"], 70)
+        self.assertTrue(any("minimum quality" in warning for warning in result["warnings"]))
+
+    def test_downscaling_stops_at_min_scale_and_warns(self):
+        options = ProcessingOptions(formats=["webp"], max_bytes=1, downscale_to_max_bytes=True, min_scale=0.5)
+        with patch(
+            "image_preparation_mcp.processing._encode",
+            side_effect=lambda image, fmt, opts, embedded=None: (b"xx", opts.min_quality),
+        ):
+            result = process_image(str(self.source), str(self.output), "bounded", options=options)
+        output = result["outputs"][0]
+        self.assertEqual((output["width"], output["height"]), (40, 20))
+        self.assertTrue(any("minimum scale" in warning for warning in result["warnings"]))
+
+    def test_crop_is_normalized_and_uses_selected_region(self):
+        source = self.root / "halves.png"
+        image = Image.new("RGB", (100, 50), "red")
+        ImageDraw.Draw(image).rectangle((50, 0, 99, 49), fill="blue")
+        image.save(source)
+
+        options = ProcessingOptions(
+            formats=["webp"],
+            max_width=100,
+            max_height=100,
+            crop=Crop(left=0.5, top=0, width=0.5, height=1),
+        )
+        result = process_image(str(source), str(self.output), "crop", options=options)
+        self.assertEqual((result["outputs"][0]["width"], result["outputs"][0]["height"]), (50, 50))
+        with Image.open(self.output / "crop.webp") as output:
+            self.assertEqual(output.getpixel((25, 25)), (0, 0, 255))
+
+    def test_crop_coordinates_follow_exif_oriented_source(self):
+        source = self.root / "oriented.png"
+        image = Image.new("RGB", (4, 2), "blue")
+        ImageDraw.Draw(image).rectangle((0, 0, 1, 1), fill="red")
+        exif = Image.Exif()
+        exif[274] = 6
+        image.save(source, exif=exif)
+
+        result = process_image(
+            str(source),
+            str(self.output),
+            "oriented",
+            options=ProcessingOptions(
+                formats=["webp"],
+                max_width=100,
+                max_height=100,
+                crop=Crop(left=0, top=0, width=1, height=0.5),
+            ),
+        )
+        self.assertEqual((result["outputs"][0]["width"], result["outputs"][0]["height"]), (2, 2))
+        with Image.open(self.output / "oriented.webp") as output:
+            pixel = output.getpixel((0, 0))
+            if not isinstance(pixel, tuple):
+                self.fail(f"Expected an RGB pixel, got {pixel!r}.")
+            red, green, blue = pixel
+            self.assertGreater(red, blue)
+            self.assertLess(green, 10)
+
+    def test_crop_bounds_and_aspect_ratio_are_validated(self):
+        with self.assertRaisesRegex(ValueError, "fit within"):
+            Crop(left=0.8, top=0, width=0.3, height=1)
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            ProcessingOptions(crop=Crop(left=0, top=0, width=1, height=1), aspect_width=1, aspect_height=1)
+        with self.assertRaisesRegex(ValueError, "min_quality"):
+            ProcessingOptions(quality=70, min_quality=75)
+
+    def test_svg_is_copied_unchanged_with_sidecar_warning(self):
+        source = self.root / "logo.svg"
+        svg = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><image href="https://example.test/a.png"/></svg>'
+        source.write_bytes(svg)
+        options = ProcessingOptions(formats=["svg"])
+
+        inspected = inspect_image(str(source))
+        self.assertEqual(inspected["format"], "SVG")
+        self.assertIsNone(inspected["width"])
+        self.assertIn("not parsed or sanitized", inspected["note"])
+
+        result = process_image(
+            str(source),
+            str(self.output),
+            "logo",
+            Metadata(title="Logo", creator="Author"),
+            options=options,
+            copy_original=True,
+            embed_credits=True,
+        )
+        self.assertEqual((self.output / "logo.svg").read_bytes(), svg)
+        self.assertEqual((self.output / "logo.original.svg").read_bytes(), svg)
+        self.assertTrue(any("not sanitized" in warning for warning in result["warnings"]))
+        self.assertTrue(any("not added to SVG" in warning for warning in result["warnings"]))
+        sidecar = self.sidecar(self.output / "logo.json")
+        self.assertFalse(sidecar["processing"]["embed_credits"])
+        output = sidecar["outputs"][0]
+        self.assertEqual(output, {"filename": "logo.svg", "variant": None, "format": "svg", "bytes": len(svg)})
+        import jsonschema
+
+        from image_preparation_mcp.models import sidecar_json_schema
+
+        jsonschema.validate(self.sidecar(self.output / "logo.json"), sidecar_json_schema())
+        metadata_update = update_metadata(str(self.output / "logo.json"), MetadataUpdate(title="Updated"))
+        self.assertFalse(any("reprocess_image" in warning for warning in metadata_update["warnings"]))
+
+        reprocessed = reprocess_image(str(self.output / "logo.json"))
+        self.assertEqual((self.output / "logo.svg").read_bytes(), svg)
+        self.assertTrue(any("not sanitized" in warning for warning in reprocessed["warnings"]))
+
+        batch_output = self.root / "batch-output"
+        batch = process_batch(
+            [
+                ImageJob(
+                    source_path=str(source),
+                    basename="batch-logo",
+                    output_dir=str(batch_output),
+                    options=options,
+                )
+            ]
+        )
+        self.assertEqual(batch["status"], "completed")
+        self.assertEqual((batch_output / "batch-logo.svg").read_bytes(), svg)
+
+    def test_svg_requires_explicit_format_and_cannot_be_created_from_raster(self):
+        source = self.root / "logo.svg"
+        source.write_text("<svg/>", encoding="utf-8")
+        empty = self.root / "empty.svg"
+        empty.write_bytes(b"")
+        with self.assertRaisesRegex(WorkflowError, "empty"):
+            inspect_image(str(empty))
+        with self.assertRaisesRegex(WorkflowError, r"formats=\['svg'\]"):
+            process_image(str(source), str(self.output), "logo")
+        with self.assertRaisesRegex(WorkflowError, "only when the source"):
+            process_image(str(self.source), str(self.output), "logo", options=ProcessingOptions(formats=["svg"]))
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            ProcessingOptions(formats=["svg", "webp"])
+        self.assertFalse(self.output.exists())
+
+    def test_inventory_entry_aggregates_immediate_sidecars_in_directory(self):
+        process_image(str(self.source), str(self.output), "a", Metadata(title="A"))
+        process_image(str(self.source), str(self.output), "b", Metadata(title="B"))
+
+        result = inventory_entry(str(self.output))
+        self.assertEqual(result["count"], 2)
+        self.assertEqual([entry["entry"]["title"] for entry in result["entries"]], ["A", "B"])
+        self.assertEqual(len(result["markdown_rows"]), 2)
+        self.assertEqual(result["markdown_table"].count("| Files |"), 1)
+
+    def test_inventory_entry_rejects_invalid_json_in_directory(self):
+        self.output.mkdir()
+        (self.output / "not-a-sidecar.json").write_text("{}", encoding="utf-8")
+        with self.assertRaises(WorkflowError):
+            inventory_entry(str(self.output))
 
     def test_separate_sidecar_dir_holds_sidecar_and_original(self):
         private = self.root / "private"
