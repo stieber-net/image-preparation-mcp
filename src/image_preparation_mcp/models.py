@@ -74,6 +74,42 @@ class Crop(BaseModel):
         return self
 
 
+class ColorAdjustment(BaseModel):
+    """Image-wide color defaults. Temperature and tint are creative sRGB adjustments, not Kelvin values."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    temperature: int = Field(
+        default=0, ge=-100, le=100, description="Cool to warm; 0 leaves the color balance unchanged."
+    )
+    tint: int = Field(default=0, ge=-100, le=100, description="Green to magenta; 0 leaves the color balance unchanged.")
+    saturation: int = Field(default=100, ge=0, le=200, description="Color intensity in percent; 100 is unchanged.")
+    brightness: int = Field(default=100, ge=0, le=200, description="Brightness in percent; 100 is unchanged.")
+    contrast: int = Field(default=100, ge=0, le=200, description="Contrast in percent; 100 is unchanged.")
+
+    @property
+    def is_neutral(self) -> bool:
+        return (
+            self.temperature == 0
+            and self.tint == 0
+            and self.saturation == 100
+            and self.brightness == 100
+            and self.contrast == 100
+        )
+
+
+class ColorAdjustmentOverride(BaseModel):
+    """Per-variant partial color settings; omitted values inherit the image-wide defaults."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    temperature: int | None = Field(default=None, ge=-100, le=100)
+    tint: int | None = Field(default=None, ge=-100, le=100)
+    saturation: int | None = Field(default=None, ge=0, le=200)
+    brightness: int | None = Field(default=None, ge=0, le=200)
+    contrast: int | None = Field(default=None, ge=0, le=200)
+
+
 class ProcessingOptions(BaseModel):
     """Output settings of one variant. Images are never upscaled."""
 
@@ -98,6 +134,9 @@ class ProcessingOptions(BaseModel):
     )
     jpeg_background: str = Field(
         default="#ffffff", pattern=r"^#[0-9a-fA-F]{6}$", description="JPEG background for transparent images."
+    )
+    color_adjustment: ColorAdjustmentOverride | None = Field(
+        default=None, description="Per-variant color overrides; unspecified controls inherit the image-wide defaults."
     )
 
     @model_validator(mode="after")
@@ -134,6 +173,7 @@ class ImageJob(BaseModel):
     output_dir: str | None = None
     sidecar_dir: str | None = None
     metadata: MetadataUpdate | None = Field(default=None, description="Overrides default metadata field by field.")
+    color_adjustment: ColorAdjustment | None = None
     options: ProcessingOptions | None = None
     variants: list[Variant] | None = Field(default=None, min_length=1, max_length=MAX_VARIANTS)
     copy_original: bool | None = None
@@ -148,6 +188,7 @@ class JobDefaults(BaseModel):
     output_dir: str | None = None
     sidecar_dir: str | None = None
     metadata: MetadataUpdate | None = None
+    color_adjustment: ColorAdjustment | None = None
     options: ProcessingOptions | None = None
     variants: list[Variant] | None = Field(default=None, min_length=1, max_length=MAX_VARIANTS)
     copy_original: bool = False
@@ -186,6 +227,7 @@ class SidecarProcessing(BaseModel):
     embed_credits: bool = Field(
         default=False, description="Credit metadata is embedded as XMP and, where ASCII-only, EXIF in the outputs."
     )
+    color_adjustment: ColorAdjustment = Field(default_factory=ColorAdjustment)
     variants: list[StoredVariant] = Field(min_length=1, max_length=MAX_VARIANTS)
 
 
@@ -243,11 +285,28 @@ class Sidecar(BaseModel):
             if "variants" not in processing:
                 options = dict(processing)
                 copy_original = options.pop("copy_original", False)
-                data = {**data, "processing": {"copy_original": copy_original, "variants": [{"options": options}]}}
+                color_adjustment = options.pop("color_adjustment", None)
+                upgraded_processing: dict[str, Any] = {
+                    "copy_original": copy_original,
+                    "variants": [{"options": options}],
+                }
+                if color_adjustment is not None:
+                    upgraded_processing["color_adjustment"] = color_adjustment
+                data = {**data, "processing": upgraded_processing}
         return data
 
     def to_json(self) -> bytes:
         data = self.model_dump(mode="json", by_alias=True)
+        for variant, stored_variant in zip(self.processing.variants, data["processing"]["variants"], strict=True):
+            overrides = variant.options.color_adjustment
+            if overrides is None:
+                stored_variant["options"].pop("color_adjustment", None)
+            else:
+                values = overrides.model_dump(exclude_none=True)
+                if values:
+                    stored_variant["options"]["color_adjustment"] = values
+                else:
+                    stored_variant["options"].pop("color_adjustment", None)
         if data.get("raw_development") is None:
             data.pop("raw_development", None)
         return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")

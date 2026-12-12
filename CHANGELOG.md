@@ -8,6 +8,17 @@ Sidecar compatibility follows its own `schema_version`.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-12
+
+### Added
+
+- `preview: true` for image preparation, batches and reprocessing. Review the
+  encoded output in a temporary HTML page and, for raster images, an inline
+  MCP contact sheet. No project files are written; `open: true` opens the page.
+- `color_adjustment` adds temperature, tint, saturation, brightness and
+  contrast for raster outputs. Sidecars record image-wide defaults and
+  per-variant overrides so reprocessing can reproduce the adjustments.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added
@@ -56,7 +67,8 @@ First public release.
   the working directory unless it is a home or root directory.
 - Bundled agent skill, printed or installed with `image-preparation-mcp skill`.
 
-[Unreleased]: https://github.com/stieber-net/image-preparation-mcp/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/stieber-net/image-preparation-mcp/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/stieber-net/image-preparation-mcp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/stieber-net/image-preparation-mcp/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/stieber-net/image-preparation-mcp/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/stieber-net/image-preparation-mcp/releases/tag/v0.1.0

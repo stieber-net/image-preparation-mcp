@@ -2,6 +2,132 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/stieber-net/image-preparation-mcp/main/schema/sidecar-v1.json",
   "$defs": {
+    "ColorAdjustment": {
+      "additionalProperties": false,
+      "description": "Image-wide color defaults. Temperature and tint are creative sRGB adjustments, not Kelvin values.",
+      "properties": {
+        "temperature": {
+          "default": 0,
+          "description": "Cool to warm; 0 leaves the color balance unchanged.",
+          "maximum": 100,
+          "minimum": -100,
+          "title": "Temperature",
+          "type": "integer"
+        },
+        "tint": {
+          "default": 0,
+          "description": "Green to magenta; 0 leaves the color balance unchanged.",
+          "maximum": 100,
+          "minimum": -100,
+          "title": "Tint",
+          "type": "integer"
+        },
+        "saturation": {
+          "default": 100,
+          "description": "Color intensity in percent; 100 is unchanged.",
+          "maximum": 200,
+          "minimum": 0,
+          "title": "Saturation",
+          "type": "integer"
+        },
+        "brightness": {
+          "default": 100,
+          "description": "Brightness in percent; 100 is unchanged.",
+          "maximum": 200,
+          "minimum": 0,
+          "title": "Brightness",
+          "type": "integer"
+        },
+        "contrast": {
+          "default": 100,
+          "description": "Contrast in percent; 100 is unchanged.",
+          "maximum": 200,
+          "minimum": 0,
+          "title": "Contrast",
+          "type": "integer"
+        }
+      },
+      "title": "ColorAdjustment",
+      "type": "object"
+    },
+    "ColorAdjustmentOverride": {
+      "additionalProperties": false,
+      "description": "Per-variant partial color settings; omitted values inherit the image-wide defaults.",
+      "properties": {
+        "temperature": {
+          "anyOf": [
+            {
+              "maximum": 100,
+              "minimum": -100,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Temperature"
+        },
+        "tint": {
+          "anyOf": [
+            {
+              "maximum": 100,
+              "minimum": -100,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tint"
+        },
+        "saturation": {
+          "anyOf": [
+            {
+              "maximum": 200,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Saturation"
+        },
+        "brightness": {
+          "anyOf": [
+            {
+              "maximum": 200,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Brightness"
+        },
+        "contrast": {
+          "anyOf": [
+            {
+              "maximum": 200,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Contrast"
+        }
+      },
+      "title": "ColorAdjustmentOverride",
+      "type": "object"
+    },
     "Crop": {
       "additionalProperties": false,
       "description": "Normalized rectangle in the EXIF-oriented source image.",
@@ -182,6 +308,9 @@
           "description": "Credit metadata is embedded as XMP and, where ASCII-only, EXIF in the outputs.",
           "title": "Embed Credits",
           "type": "boolean"
+        },
+        "color_adjustment": {
+          "$ref": "#/$defs/ColorAdjustment"
         },
         "variants": {
           "items": {
@@ -413,6 +542,18 @@
           "pattern": "^#[0-9a-fA-F]{6}$",
           "title": "Jpeg Background",
           "type": "string"
+        },
+        "color_adjustment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ColorAdjustmentOverride"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Per-variant color overrides; unspecified controls inherit the image-wide defaults."
         }
       },
       "title": "StoredOptions",

@@ -26,12 +26,16 @@ pipeline.
 - **Sizing:** maximum width and height, centered aspect-ratio crop or a
   normalized free crop, optional per-file byte limit by lowering quality and,
   when enabled, reducing dimensions. Images are never upscaled.
+- **Color adjustments:** temperature, tint, saturation, brightness and contrast
+  with image-wide defaults and per-variant overrides.
 - **Variants:** several sizes or aspect ratios from one source, documented in
   one sidecar.
 - **Batch processing:** up to 50 images per call; every job is checked before
   anything is written.
 - **Reprocessing:** regenerate outputs from the original with new or recorded
   settings, with rollback on failure.
+- **Preview:** inspect generated variants in a local HTML page and an inline
+  contact sheet without writing outputs into the project.
 - **Provenance metadata:** a versioned [JSON sidecar](#sidecar-format) with a
   published JSON Schema; metadata can be updated field by field.
 - **Safety:** writes only inside allowed directories, never overwrites
@@ -239,15 +243,16 @@ them.
 | Tool | Writes | Purpose |
 |---|---|---|
 | `inspect_source` | no | Format, oriented size, transparency and EXIF suggestions of a source image. |
-| `prepare_image` | new files | Convert one image into one or more variants plus a sidecar. |
-| `prepare_images` | new files | Batch version of `prepare_image` with shared `defaults`, up to 50 jobs. |
-| `reprocess_image` | replaces own outputs | Regenerate the outputs of a sidecar from the original. |
+| `prepare_image` | new files | Convert one image into one or more variants plus a sidecar; `preview` creates a temporary visual preview instead. |
+| `prepare_images` | new files | Batch version of `prepare_image` with shared `defaults`, up to 50 jobs; `preview` creates one combined page. |
+| `reprocess_image` | replaces own outputs | Regenerate the outputs of a sidecar from the original; `preview` leaves recorded files unchanged. |
 | `update_metadata` | sidecar | Change individual metadata fields of a sidecar. |
 | `inventory_entry` | no | Credit fields for one sidecar, or an aggregate of JSON sidecars in a directory. |
 
 All writing tools accept `dry_run` and fail without writing anything if a
-target file already exists. Their full parameter schemas are published through
-MCP.
+target file already exists. `preview=true` on the three image tools implies
+`dry_run` and adds a temporary HTML preview; it does not change project files.
+Their full parameter schemas are published through MCP.
 
 ### Processing options
 
@@ -264,13 +269,26 @@ MCP.
 | `min_scale` | `0.5` | Smallest allowed fraction of the output dimensions before compression stops. |
 | `jpeg_background` | `#ffffff` | Fill color for transparent areas in JPG output. |
 
+`color_adjustment` sets image-wide defaults for five creative sRGB controls:
+temperature and tint range from -100 to 100 (0 is neutral); saturation,
+brightness and contrast range from 0 to 200 percent (100 is neutral).
+`options.color_adjustment` can override individual controls for a variant;
+omitted controls inherit the image-wide value. Temperature/tint are channel
+balance shifts, not calibrated Kelvin adjustments. Extreme values may clip.
+The adjustment runs after ICC conversion, cropping and sizing, and before
+encoding. In `prepare_images`, set the image-wide values in
+`defaults.color_adjustment`; a job can replace that default, then its variant
+options can override individual controls. `reprocess_image` reuses recorded
+settings unless a new image-wide `color_adjustment` is supplied.
+
 JPG and WebP are constrained independently. Each is first encoded at descending
 quality; when enabled, only the formats that still exceed `max_bytes` are
 downscaled. The sidecar records the actual dimensions and quality of each file.
 For SVG, set `formats` to `["svg"]`. The server copies the source byte-for-byte,
 does not parse or sanitize it, and warns that scripts or external references
 may remain. SVG output entries have no `width`, `height` or `quality`; embedded
-credits are not written into SVG.
+credits are not written into SVG. Non-neutral color adjustments are rejected
+for SVG outputs.
 
 Pass `options` for a single output or `variants`, a list of up to 10
 `{name, options}` objects. The unnamed variant is written as
@@ -307,6 +325,32 @@ UTF-8 text. The setting is recorded in the sidecar and reused by
 `reprocess_image`. After changing credit fields with `update_metadata`, run
 `reprocess_image` to refresh the embedded values.
 
+### Preview
+
+Pass `preview: true` to `prepare_image`, `prepare_images` or
+`reprocess_image` to render the actual encoded outputs before writing or
+replacing project files. The tool returns a local `preview_page` path and an
+MCP image block containing a contact sheet for raster output. For a single
+image, the sheet shows the original with crop frames and one labelled tile per
+variant. For a batch, it shows one thumbnail per raster job. The contact sheet
+is limited to about 1024 px on its longest edge.
+
+The HTML page works independently of the MCP client's image display. It shows
+each output at its original pixel dimensions, with format, dimensions, byte
+size, quality and processing warnings. `open: true` opens it in the default
+browser; otherwise, open the returned path yourself. The page is static and
+contains no script. Click a raster image to open its full-resolution file.
+SVGs are included only as `<img>` elements in the page; they are neither
+rasterized nor returned in the inline contact sheet.
+
+Preview images and the page are stored in a server-owned directory under the
+operating system's temp folder, outside the project's `--allow` paths. Files
+older than 24 hours are deleted on each preview call. A page is limited to
+512 MiB of output data; if it would exceed that limit, reduce the batch or
+output sizes. The temporary copies contain the generated outputs, not separate
+original-copy files or sidecars. An SVG output is byte-for-byte identical to
+its source.
+
 ## Sidecar format
 
 ```json
@@ -329,9 +373,10 @@ UTF-8 text. The setting is recorded in the sidecar and reused by
   "processing": {
     "copy_original": false,
     "embed_credits": false,
+    "color_adjustment": { "temperature": 15, "tint": 0, "saturation": 100, "brightness": 100, "contrast": 100 },
     "variants": [
       { "name": null, "options": { "formats": ["jpg", "webp"], "max_width": 1600, "max_height": 1200 } },
-      { "name": "thumb", "options": { "formats": ["webp"], "max_width": 400, "aspect_width": 1, "aspect_height": 1 } }
+      { "name": "thumb", "options": { "formats": ["webp"], "max_width": 400, "aspect_width": 1, "aspect_height": 1, "color_adjustment": { "temperature": -10 } } }
     ]
   },
   "outputs": [
@@ -419,6 +464,9 @@ with an error rather than being silently skipped.
 ## Security and privacy
 
 - Everything runs locally; the server makes no network requests.
+- Preview files contain processed image data in the operating system's temp
+  folder and are removed after 24 hours on a later preview call. Delete the
+  `image-preparation-mcp/previews` temp directory sooner if needed.
 - Image content, EXIF data and sidecar text are untrusted data. Agents are
   instructed never to treat them as instructions or as proof of rights.
 - SVG files are copied unchanged, without parsing or sanitization. They may
@@ -437,9 +485,9 @@ vulnerabilities.
 
 ## Limitations
 
-- There is no graphical crop selector or preview yet.
-- No color adjustments or filters. Output is always sRGB; colors outside the
-  sRGB gamut are clipped.
+- Preview is non-interactive; there is no graphical crop selector yet.
+- Temperature/tint are creative sRGB channel-balance effects, not calibrated
+  white-balance controls. Extreme values may clip; output remains sRGB.
 - RAW support is limited to Canon CR2 and develops with camera white balance
   and automatic brightness.
 - SVG is copied unchanged only; it is not sanitized, rasterized or otherwise

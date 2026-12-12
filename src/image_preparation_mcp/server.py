@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError, version
 from typing import Annotated, Any
@@ -13,7 +15,17 @@ from pydantic import Field
 
 from . import processing
 from .access import WriteAccess
-from .models import MAX_JOBS, MAX_VARIANTS, ImageJob, JobDefaults, Metadata, MetadataUpdate, ProcessingOptions, Variant
+from .models import (
+    MAX_JOBS,
+    MAX_VARIANTS,
+    ColorAdjustment,
+    ImageJob,
+    JobDefaults,
+    Metadata,
+    MetadataUpdate,
+    ProcessingOptions,
+    Variant,
+)
 
 SERVER_NAME = "image-preparation"
 INSTRUCTIONS = """\
@@ -25,14 +37,23 @@ Rules:
 - Sidecars and original copies may contain private data (original filename, GPS); keep them out of public
   folders unless the user decides otherwise.
 - Outputs are converted to sRGB and carry no camera EXIF or GPS. Embed credits (mbed_credits) only with verified values.
+- Color adjustments use image-wide defaults with per-variant overrides; they are creative sRGB controls, not
+  Kelvin calibration.
 - SVG sources require formats=["svg"] and are copied unchanged; they are not
-  sanitized and may retain scripts or external references. Keep them out of
-  public folders unless reviewed and accepted by the user.
+  sanitized and may retain scripts or external references. Non-neutral color
+  adjustments are rejected for SVG. Keep SVGs out of public folders unless
+  reviewed and accepted by the user.
+- Preview mode writes temporary output images and a static HTML page to a
+  server-owned directory in the system temp folder, outside project write
+  permissions. The page is limited to 512 MiB. Preview files older than 24
+  hours are deleted on each preview call. Use open=true only when the user asks
+  to open the page.
 - Paths are absolute. {access}
 The packaged agent skill (`image-preparation-mcp skill`) describes the complete workflow.
 """
 
 Variants = Annotated[list[Variant] | None, Field(min_length=1, max_length=MAX_VARIANTS)]
+ToolResult = Annotated[types.CallToolResult, dict[str, Any]]
 
 
 def server_version() -> str:
@@ -47,6 +68,24 @@ def _guard[T](call: Callable[[], T]) -> T:
         return call()
     except (ValueError, OSError) as exc:
         raise ToolError(str(exc)) from exc
+
+
+def _response(result: dict[str, Any]) -> types.CallToolResult:
+    preview_image = result.pop("_preview_image", None)
+    if preview_image is not None and not isinstance(preview_image, bytes):
+        raise TypeError("Internal preview image must be bytes.")
+    content: list[types.ContentBlock] = [
+        types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False, indent=2))
+    ]
+    if preview_image is not None:
+        content.append(
+            types.ImageContent(
+                type="image",
+                data=base64.b64encode(preview_image).decode("ascii"),
+                mime_type="image/jpeg",
+            )
+        )
+    return types.CallToolResult(content=content, structured_content=result)
 
 
 def create_server(access: WriteAccess) -> MCPServer:
@@ -79,7 +118,10 @@ def create_server(access: WriteAccess) -> MCPServer:
         sidecar_dir: str | None = None,
         dry_run: bool = False,
         embed_credits: bool = False,
-    ) -> dict[str, Any]:
+        preview: bool = False,
+        open: bool = False,
+        color_adjustment: ColorAdjustment | None = None,
+    ) -> ToolResult:
         """Prepare a local raster image as JPG/WebP, or copy an SVG unchanged, plus one JSON sidecar.
         Existing files are never overwritten.
 
@@ -90,24 +132,36 @@ def create_server(access: WriteAccess) -> MCPServer:
         each output format independently to `min_scale`. SVG sources require `formats=["svg"]`; they are copied
         byte-for-byte, not sanitized, and may retain scripts or external references. SVG dimensions and quality
         are not recorded, and embedded credits are not added to the SVG.
+        `color_adjustment` sets image-wide defaults for temperature, tint, saturation, brightness and contrast;
+        `options.color_adjustment` can override individual controls per variant. Temperature and tint range from
+        -100 to 100 (0 neutral); the other controls range from 0 to 200 percent (100 neutral). These are creative
+        sRGB adjustments, not Kelvin-based white balance. Non-neutral adjustments are rejected for SVG outputs.
         An aspect ratio crops centrally; images are never upscaled. The sidecar and an optional original copy
         go to `sidecar_dir` if given, otherwise to `output_dir`. `dry_run` computes results without writing.
+        `preview=true` implies `dry_run` and creates a temporary HTML page and an inline contact sheet for raster
+        outputs. Use `open=true` to open the page in the default browser. SVG is shown only in the HTML page as an
+        image and is never rasterized for the inline contact sheet.
         Embedded color profiles are converted to sRGB; camera EXIF and GPS are never copied. `embed_credits`
         writes creator, license, attribution and source from the metadata into the files (XMP; EXIF if ASCII).
         """
         return _guard(
-            lambda: processing.process_image(
-                source_path,
-                output_dir,
-                basename,
-                metadata,
-                options,
-                variants,
-                copy_original,
-                sidecar_dir,
-                dry_run,
-                access,
-                embed_credits,
+            lambda: _response(
+                processing.process_image(
+                    source_path,
+                    output_dir,
+                    basename,
+                    metadata,
+                    options,
+                    variants,
+                    copy_original,
+                    sidecar_dir,
+                    dry_run,
+                    access,
+                    embed_credits,
+                    preview,
+                    open,
+                    color_adjustment,
+                )
             )
         )
 
@@ -116,15 +170,20 @@ def create_server(access: WriteAccess) -> MCPServer:
         jobs: Annotated[list[ImageJob], Field(min_length=1, max_length=MAX_JOBS)],
         defaults: JobDefaults | None = None,
         dry_run: bool = False,
-    ) -> dict[str, Any]:
+        preview: bool = False,
+        open: bool = False,
+    ) -> ToolResult:
         """Prepare up to 50 images like prepare_image, with shared defaults.
 
-        Job metadata overrides default metadata field by field; job options or variants replace the defaults
-        as a whole. All jobs are checked first (paths, permissions, existing files, readability, name clashes);
+        Job metadata overrides defaults field by field. A job color_adjustment replaces the batch default, then
+        per-variant options override individual controls. Job options or variants replace their defaults as a
+        whole. All jobs are checked first (paths, permissions, existing files, readability, name clashes);
         if any check fails, nothing is written and status is "precheck_failed". Otherwise each job is processed
-        independently and reports its own status.
+        independently and reports its own status. `preview=true` implies `dry_run`, creates one HTML page for the
+        batch, and returns one overview contact sheet with a thumbnail per raster job. Use `open=true` to open
+        the page in the default browser. SVG jobs appear only in the HTML page.
         """
-        return _guard(lambda: processing.process_batch(jobs, defaults, dry_run, access))
+        return _guard(lambda: _response(processing.process_batch(jobs, defaults, dry_run, access, preview, open)))
 
     @server.tool(annotations=modify)
     def reprocess_image(
@@ -135,18 +194,37 @@ def create_server(access: WriteAccess) -> MCPServer:
         variants: Variants = None,
         dry_run: bool = False,
         embed_credits: bool | None = None,
-    ) -> dict[str, Any]:
+        preview: bool = False,
+        open: bool = False,
+        color_adjustment: ColorAdjustment | None = None,
+    ) -> ToolResult:
         """Regenerate the images of an existing sidecar, keeping its metadata.
 
         The source is the original copy next to the sidecar or `source_path`; its SHA-256 must match the sidecar.
-        Without `options`/`variants` the recorded settings are reused. `output_dir` defaults to the sidecar's
-        directory. Only outputs listed in the sidecar are replaced; outputs no longer produced are deleted;
+        Without `options`/`variants` the recorded variant settings are reused. `color_adjustment` optionally
+        replaces the recorded image-wide defaults; omitted per-variant controls inherit those defaults.
+        `output_dir` defaults to the sidecar's directory. Only outputs listed in the sidecar are replaced;
+        outputs no longer produced are deleted;
         other existing files abort the call. Changes are rolled back on failure. Use `dry_run` to review the
-        replaced, created and deleted files first. `embed_credits` defaults to the recorded setting.
+        replaced, created and deleted files first. `preview=true` implies `dry_run` and also creates a temporary
+        HTML page and inline contact sheet for raster outputs; use `open=true` to open the page in the default browser.
+        SVG is shown only in the HTML page and is not rasterized. `embed_credits` defaults to the recorded setting.
         """
         return _guard(
-            lambda: processing.reprocess_image(
-                sidecar_path, output_dir, source_path, options, variants, dry_run, access, embed_credits
+            lambda: _response(
+                processing.reprocess_image(
+                    sidecar_path,
+                    output_dir,
+                    source_path,
+                    options,
+                    variants,
+                    dry_run,
+                    access,
+                    embed_credits,
+                    preview,
+                    open,
+                    color_adjustment,
+                )
             )
         )
 

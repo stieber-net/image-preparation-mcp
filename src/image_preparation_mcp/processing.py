@@ -5,12 +5,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import math
 import os
 import re
 import uuid
 import warnings
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,6 +20,7 @@ from PIL import ExifTags, Image, ImageCms, ImageOps, UnidentifiedImageError
 from pydantic import ValidationError
 
 from .access import WriteAccess
+from .color import apply_color_adjustment
 from .models import (
     MAX_JOBS,
     MAX_PIXELS,
@@ -27,6 +28,8 @@ from .models import (
     MAX_VARIANTS,
     REQUIRED_METADATA,
     SCHEMA_URL,
+    ColorAdjustment,
+    ColorAdjustmentOverride,
     ImageJob,
     JobDefaults,
     Metadata,
@@ -44,6 +47,15 @@ from .models import (
     SVGSidecarOutput,
     Variant,
     WorkflowError,
+)
+from .preview import (
+    PreviewOutput,
+    PreviewPageWriter,
+    cleanup_expired_previews,
+    create_contact_sheet,
+    create_overview_sheet,
+    create_overview_thumbnail,
+    crop_box,
 )
 
 RAW_DEVELOPMENT = RawDevelopment(
@@ -219,25 +231,8 @@ def _name(value: str, label: str = "Output basename") -> str:
 
 
 def _resize(image: Image.Image, options: ProcessingOptions) -> Image.Image:
-    if options.crop is not None:
-        crop = options.crop
-        left = math.floor(crop.left * image.width)
-        top = math.floor(crop.top * image.height)
-        right = math.ceil((crop.left + crop.width) * image.width)
-        bottom = math.ceil((crop.top + crop.height) * image.height)
-        result = image.crop((left, top, right, bottom))
-    elif options.aspect_width is not None and options.aspect_height is not None:
-        target_ratio = options.aspect_width / options.aspect_height
-        if image.width / image.height > target_ratio:
-            width = max(1, round(image.height * target_ratio))
-            left = (image.width - width) // 2
-            result = image.crop((left, 0, left + width, image.height))
-        else:
-            height = max(1, round(image.width / target_ratio))
-            top = (image.height - height) // 2
-            result = image.crop((0, top, image.width, top + height))
-    else:
-        result = image.copy()
+    bounds = crop_box(image.width, image.height, options)
+    result = image.crop(bounds) if bounds is not None else image.copy()
     result.thumbnail((options.max_width, options.max_height), Image.Resampling.LANCZOS)
     mode = "RGBA" if "A" in result.getbands() or "transparency" in result.info else "RGB"
     if result.mode == mode:
@@ -408,16 +403,29 @@ class _Rendered:
     files: dict[str, bytes]
     warnings: list[str]
     is_raw: bool
+    preview_image: bytes | None = None
 
 
 def _render(
-    source: Path, data: bytes, basename: str, variants: Sequence[Variant], credits: dict[str, bytes] | None = None
+    source: Path,
+    data: bytes,
+    basename: str,
+    variants: Sequence[Variant],
+    credits: dict[str, bytes] | None = None,
+    include_preview: bool = False,
+    color_adjustment: ColorAdjustment | None = None,
 ) -> _Rendered:
+    defaults = ColorAdjustment() if color_adjustment is None else color_adjustment
     if _is_svg(source):
         if not data:
             raise WorkflowError("SVG source is empty.")
         if any(variant.options.formats != ["svg"] for variant in variants):
             raise WorkflowError("SVG sources require formats=['svg']; the source is copied unchanged.")
+        if any(
+            not _effective_color_adjustment(defaults, variant.options.color_adjustment).is_neutral
+            for variant in variants
+        ):
+            raise WorkflowError("Color adjustments are not supported for SVG outputs; use neutral values.")
         outputs: list[SidecarOutput] = []
         files: dict[str, bytes] = {}
         messages = [
@@ -459,43 +467,56 @@ def _render(
             for variant in variants:
                 options = variant.options
                 stem = basename if variant.name is None else f"{basename}-{variant.name}"
-                image = _resize(oriented, options)
+                resized = _resize(oriented, options)
                 try:
-                    for fmt in options.formats:
-                        if fmt == "svg":
-                            raise WorkflowError(
-                                "SVG output is supported only when the source file has an .svg extension."
+                    image = apply_color_adjustment(
+                        resized, _effective_color_adjustment(defaults, options.color_adjustment)
+                    )
+                    try:
+                        for fmt in options.formats:
+                            if fmt == "svg":
+                                raise WorkflowError(
+                                    "SVG output is supported only when the source file has an .svg extension."
+                                )
+                            encoded, quality, width, height = _encode_with_limits(image, fmt, options, embedded)
+                            filename = f"{stem}.{fmt}"
+                            files[filename] = encoded
+                            outputs.append(
+                                RasterSidecarOutput(
+                                    filename=filename,
+                                    variant=variant.name,
+                                    format=fmt,
+                                    width=width,
+                                    height=height,
+                                    bytes=len(encoded),
+                                    quality=quality,
+                                )
                             )
-                        encoded, quality, width, height = _encode_with_limits(image, fmt, options, embedded)
-                        filename = f"{stem}.{fmt}"
-                        files[filename] = encoded
-                        outputs.append(
-                            RasterSidecarOutput(
-                                filename=filename,
-                                variant=variant.name,
-                                format=fmt,
-                                width=width,
-                                height=height,
-                                bytes=len(encoded),
-                                quality=quality,
-                            )
-                        )
-                        if options.max_bytes is not None and len(encoded) > options.max_bytes:
-                            suffix = " and minimum scale" if options.downscale_to_max_bytes else ""
-                            messages.append(f"{filename}: size limit not reached at minimum quality{suffix}.")
-                    if image.mode == "RGBA" and "jpg" in options.formats:
-                        messages.append(f"{stem}.jpg: transparency was replaced with {options.jpeg_background}.")
+                            if options.max_bytes is not None and len(encoded) > options.max_bytes:
+                                suffix = " and minimum scale" if options.downscale_to_max_bytes else ""
+                                messages.append(f"{filename}: size limit not reached at minimum quality{suffix}.")
+                        if image.mode == "RGBA" and "jpg" in options.formats:
+                            messages.append(f"{stem}.jpg: transparency was replaced with {options.jpeg_background}.")
+                    finally:
+                        image.close()
                 finally:
-                    image.close()
+                    resized.close()
+            contact_sheet = create_contact_sheet(oriented, variants, outputs, files) if include_preview else None
         finally:
             oriented.close()
-    return _Rendered(outputs, files, messages, is_cr2)
+    return _Rendered(outputs, files, messages, is_cr2, contact_sheet)
 
 
 def _stored_variants(variants: Sequence[Variant]) -> list[StoredVariant]:
-    return [
-        StoredVariant(name=variant.name, options=StoredOptions(**variant.options.model_dump())) for variant in variants
-    ]
+    stored = []
+    for variant in variants:
+        options = variant.options.model_dump()
+        if variant.options.color_adjustment is None:
+            options.pop("color_adjustment", None)
+        else:
+            options["color_adjustment"] = variant.options.color_adjustment.model_dump(exclude_none=True)
+        stored.append(StoredVariant(name=variant.name, options=StoredOptions(**options)))
+    return stored
 
 
 def _missing(metadata: Metadata) -> list[str]:
@@ -572,6 +593,7 @@ class _Plan:
     sidecar_dir: Path
     metadata: Metadata
     variants: list[Variant]
+    color_adjustment: ColorAdjustment
     copy_original: bool
     embed_credits: bool = False
 
@@ -604,6 +626,7 @@ def _plan(
     sidecar_dir: str | None,
     access: WriteAccess | None,
     embed_credits: bool = False,
+    color_adjustment: ColorAdjustment | None = None,
 ) -> _Plan:
     source = _source(source_path)
     destination = _directory(output_dir, "Output directory")
@@ -618,6 +641,7 @@ def _plan(
         sidecar_dir=private,
         metadata=metadata or Metadata(),
         variants=_variants(options, variants),
+        color_adjustment=ColorAdjustment() if color_adjustment is None else color_adjustment,
         copy_original=copy_original,
         embed_credits=embed_credits,
     )
@@ -626,6 +650,11 @@ def _plan(
             raise WorkflowError("SVG sources require formats=['svg']; the source is copied unchanged.")
         if not _is_svg(source) and "svg" in variant.options.formats:
             raise WorkflowError("SVG output is supported only when the source file has an .svg extension.")
+        if (
+            "svg" in variant.options.formats
+            and not _effective_color_adjustment(plan.color_adjustment, variant.options.color_adjustment).is_neutral
+        ):
+            raise WorkflowError("Color adjustments are not supported for SVG outputs; use neutral values.")
     targets = plan.targets()
     if len(set(targets)) != len(targets):
         raise WorkflowError("Two outputs would have the same filename.")
@@ -637,9 +666,38 @@ def _plan(
     return plan
 
 
-def _execute(plan: _Plan, data: bytes, dry_run: bool) -> dict[str, Any]:
+def _preview_outputs(rendered: _Rendered) -> list[PreviewOutput]:
+    return [
+        PreviewOutput(
+            filename=output.filename,
+            format=output.format,
+            data=rendered.files[output.filename],
+            width=getattr(output, "width", None),
+            height=getattr(output, "height", None),
+            quality=getattr(output, "quality", None),
+        )
+        for output in rendered.outputs
+    ]
+
+
+def _effective_color_adjustment(
+    defaults: ColorAdjustment, overrides: ColorAdjustmentOverride | None
+) -> ColorAdjustment:
+    if overrides is None:
+        return defaults
+    return defaults.model_copy(update=overrides.model_dump(exclude_none=True))
+
+
+def _validate_preview_options(preview: bool, open_preview: bool) -> None:
+    if open_preview and not preview:
+        raise WorkflowError("open requires preview=true.")
+
+
+def _execute(
+    plan: _Plan, data: bytes, dry_run: bool, include_preview: bool = False
+) -> tuple[dict[str, Any], _Rendered]:
     credits = _credit_metadata(plan.metadata) if plan.embed_credits else None
-    rendered = _render(plan.source, data, plan.basename, plan.variants, credits)
+    rendered = _render(plan.source, data, plan.basename, plan.variants, credits, include_preview, plan.color_adjustment)
     if plan.embed_credits and not credits and not _is_svg(plan.source):
         rendered.warnings.append("embed_credits is enabled, but no credit fields are set; nothing was embedded.")
     original = plan.original_path
@@ -650,6 +708,7 @@ def _execute(plan: _Plan, data: bytes, dry_run: bool) -> dict[str, Any]:
         processing=SidecarProcessing(
             copy_original=plan.copy_original,
             embed_credits=plan.embed_credits and not _is_svg(plan.source),
+            color_adjustment=plan.color_adjustment,
             variants=_stored_variants(plan.variants),
         ),
         outputs=rendered.outputs,
@@ -662,7 +721,7 @@ def _execute(plan: _Plan, data: bytes, dry_run: bool) -> dict[str, Any]:
     files[plan.sidecar_path] = sidecar.to_json()
     if not dry_run:
         _write_new(files)
-    return {
+    result = {
         "dry_run": dry_run,
         "output_directory": str(plan.output_dir),
         "outputs": [output.model_dump() for output in rendered.outputs],
@@ -671,6 +730,7 @@ def _execute(plan: _Plan, data: bytes, dry_run: bool) -> dict[str, Any]:
         "warnings": rendered.warnings,
         "missing_metadata": _missing(plan.metadata),
     }
+    return result, rendered
 
 
 def process_image(
@@ -685,7 +745,13 @@ def process_image(
     dry_run: bool = False,
     access: WriteAccess | None = None,
     embed_credits: bool = False,
+    preview: bool = False,
+    open_preview: bool = False,
+    color_adjustment: ColorAdjustment | None = None,
 ) -> dict[str, Any]:
+    _validate_preview_options(preview, open_preview)
+    if preview:
+        cleanup_expired_previews()
     plan = _plan(
         source_path,
         output_dir,
@@ -697,8 +763,24 @@ def process_image(
         sidecar_dir,
         access,
         embed_credits,
+        color_adjustment,
     )
-    return _execute(plan, _read_source(plan.source), dry_run)
+    result, rendered = _execute(plan, _read_source(plan.source), dry_run or preview, include_preview=preview)
+    if preview:
+        with PreviewPageWriter() as page_writer:
+            page_writer.add_section(
+                plan.basename,
+                _preview_outputs(rendered),
+                rendered.warnings,
+                result["missing_metadata"],
+            )
+            page, opened, warning = page_writer.finalize(open_preview)
+        result.update({"preview_page": str(page), "preview_opened": opened})
+        if warning:
+            result["warnings"].append(warning)
+        if rendered.preview_image is not None:
+            result["_preview_image"] = rendered.preview_image
+    return result
 
 
 def _partial(metadata: MetadataUpdate | None) -> dict[str, str]:
@@ -710,8 +792,14 @@ def process_batch(
     defaults: JobDefaults | None = None,
     dry_run: bool = False,
     access: WriteAccess | None = None,
+    preview: bool = False,
+    open_preview: bool = False,
 ) -> dict[str, Any]:
     """Check all jobs before writing anything, then process each job independently."""
+    _validate_preview_options(preview, open_preview)
+    if preview:
+        cleanup_expired_previews()
+    effective_dry_run = dry_run or preview
     if not 1 <= len(jobs) <= MAX_JOBS:
         raise WorkflowError(f"Between 1 and {MAX_JOBS} jobs are required.")
     defaults = defaults or JobDefaults()
@@ -737,6 +825,7 @@ def process_batch(
                 job.sidecar_dir if job.sidecar_dir is not None else defaults.sidecar_dir,
                 access,
                 defaults.embed_credits if job.embed_credits is None else job.embed_credits,
+                job.color_adjustment if job.color_adjustment is not None else defaults.color_adjustment,
             )
             _probe(plan.source)
             plans.append(plan)
@@ -751,7 +840,7 @@ def process_batch(
             owners.setdefault(target, index)
     if errors:
         return {
-            "dry_run": dry_run,
+            "dry_run": effective_dry_run,
             "status": "precheck_failed",
             "written": False,
             "jobs": [
@@ -762,17 +851,51 @@ def process_batch(
             ],
         }
     results: list[dict[str, Any]] = []
-    for index, plan in enumerate(plans):
-        assert plan is not None
-        try:
-            results.append(
-                {"index": index, "basename": plan.basename, "status": "ok"}
-                | _execute(plan, _read_source(plan.source), dry_run)
-            )
-        except (WorkflowError, OSError, ValueError) as exc:
-            results.append({"index": index, "basename": plan.basename, "status": "error", "error": str(exc)})
+    overview_tiles: list[tuple[str, bytes]] = []
+    writer_context = PreviewPageWriter() if preview else nullcontext(None)
+    page: Path | None = None
+    opened = False
+    preview_warning: str | None = None
+    contact_sheet: bytes | None = None
+    with writer_context as page_writer:
+        for index, plan in enumerate(plans):
+            assert plan is not None
+            title = f"Job {index + 1}: {plan.basename}"
+            try:
+                data = _read_source(plan.source)
+                result, rendered = _execute(plan, data, effective_dry_run)
+            except (WorkflowError, OSError, ValueError) as exc:
+                if page_writer is not None:
+                    page_writer.add_error(title, str(exc))
+                results.append({"index": index, "basename": plan.basename, "status": "error", "error": str(exc)})
+                continue
+            if page_writer is not None:
+                page_writer.add_section(
+                    title, _preview_outputs(rendered), rendered.warnings, result["missing_metadata"]
+                )
+                first_raster = next((output for output in rendered.outputs if output.format in {"jpg", "webp"}), None)
+                if first_raster is not None:
+                    overview_tiles.append(
+                        (f"Job {index + 1}", create_overview_thumbnail(rendered.files[first_raster.filename]))
+                    )
+            results.append({"index": index, "basename": plan.basename, "status": "ok"} | result)
+        if page_writer is not None:
+            contact_sheet = create_overview_sheet(overview_tiles)
+            page, opened, preview_warning = page_writer.finalize(open_preview)
     failed = any(result["status"] == "error" for result in results)
-    return {"dry_run": dry_run, "status": "partial" if failed else "completed", "jobs": results}
+    response: dict[str, Any] = {
+        "dry_run": effective_dry_run,
+        "status": "partial" if failed else "completed",
+        "jobs": results,
+    }
+    if page_writer is not None:
+        assert page is not None
+        response.update({"preview_page": str(page), "preview_opened": opened})
+        if preview_warning:
+            response["preview_warnings"] = [preview_warning]
+        if contact_sheet is not None:
+            response["_preview_image"] = contact_sheet
+    return response
 
 
 # Existing sidecars
@@ -831,8 +954,14 @@ def reprocess_image(
     dry_run: bool = False,
     access: WriteAccess | None = None,
     embed_credits: bool | None = None,
+    preview: bool = False,
+    open_preview: bool = False,
+    color_adjustment: ColorAdjustment | None = None,
 ) -> dict[str, Any]:
     """Regenerate the images of a sidecar from its verified original, replacing only its own outputs."""
+    _validate_preview_options(preview, open_preview)
+    if preview:
+        cleanup_expired_previews()
     path, sidecar = _load_sidecar(sidecar_path)
     if path.suffix.lower() != ".json":
         raise WorkflowError("Sidecar filename must end with .json.")
@@ -866,6 +995,7 @@ def reprocess_image(
         ]
     else:
         new_variants = _variants(options, variants)
+    effective_color_adjustment = sidecar.processing.color_adjustment if color_adjustment is None else color_adjustment
     new_names = _output_names(basename, new_variants)
     old_names = [output.filename for output in sidecar.outputs]
     present = [name for name in old_names if (destination / name).exists()]
@@ -889,7 +1019,15 @@ def reprocess_image(
     requested_embed = sidecar.processing.embed_credits if embed_credits is None else embed_credits
     embed = requested_embed and not _is_svg(source)
     credits = _credit_metadata(sidecar.metadata) if embed else None
-    rendered = _render(source, data, basename, new_variants, credits)
+    rendered = _render(
+        source,
+        data,
+        basename,
+        new_variants,
+        credits,
+        include_preview=preview,
+        color_adjustment=effective_color_adjustment,
+    )
     messages = rendered.warnings + messages
     if requested_embed and not embed:
         messages.append("Embedded credits are not added to SVG; use the JSON sidecar metadata.")
@@ -899,19 +1037,24 @@ def reprocess_image(
         update={
             "schema_uri": SCHEMA_URL,
             "processing": sidecar.processing.model_copy(
-                update={"variants": _stored_variants(new_variants), "embed_credits": embed}
+                update={
+                    "variants": _stored_variants(new_variants),
+                    "embed_credits": embed,
+                    "color_adjustment": effective_color_adjustment,
+                }
             ),
             "outputs": rendered.outputs,
             "raw_development": RAW_DEVELOPMENT if rendered.is_raw else None,
         }
     )
     deleted = [name for name in present if name not in new_names]
-    if not dry_run:
+    effective_dry_run = dry_run or preview
+    if not effective_dry_run:
         files = {destination / name: blob for name, blob in rendered.files.items()}
         files[path] = updated.to_json()
         _commit(files, [destination / name for name in deleted])
-    return {
-        "dry_run": dry_run,
+    result: dict[str, Any] = {
+        "dry_run": effective_dry_run,
         "output_directory": str(destination),
         "sidecar": str(path),
         "source": str(source),
@@ -922,6 +1065,21 @@ def reprocess_image(
         "warnings": messages,
         "missing_metadata": _missing(sidecar.metadata),
     }
+    if preview:
+        with PreviewPageWriter() as page_writer:
+            page_writer.add_section(
+                basename,
+                _preview_outputs(rendered),
+                messages,
+                result["missing_metadata"],
+            )
+            page, opened, warning = page_writer.finalize(open_preview)
+        result.update({"preview_page": str(page), "preview_opened": opened})
+        if warning:
+            result["warnings"].append(warning)
+        if rendered.preview_image is not None:
+            result["_preview_image"] = rendered.preview_image
+    return result
 
 
 def _inventory_entry_for_sidecar(path: Path) -> dict[str, Any]:

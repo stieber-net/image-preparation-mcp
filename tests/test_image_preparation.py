@@ -1,10 +1,13 @@
+import base64
 import contextlib
 import hashlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +19,10 @@ from mcp.client.stdio import stdio_client
 from PIL import ExifTags, Image, ImageDraw
 
 from image_preparation_mcp.access import AccessError, WriteAccess
+from image_preparation_mcp.color import apply_color_adjustment
 from image_preparation_mcp.models import (
+    ColorAdjustment,
+    ColorAdjustmentOverride,
     Crop,
     ImageJob,
     JobDefaults,
@@ -45,6 +51,13 @@ class TempDirTestCase(unittest.TestCase):
         self.source = self.root / "source.png"
         Image.new("RGBA", (80, 40), (255, 0, 0, 128)).save(self.source)
         self.output = self.root / "output"
+
+    @staticmethod
+    def pixel(image: Image.Image, position: tuple[int, int] = (0, 0)) -> tuple[int, ...]:
+        value = image.getpixel(position)
+        if not isinstance(value, tuple):
+            raise AssertionError(f"Expected a multi-channel pixel, got {value!r}.")
+        return value
 
     def sidecar(self, path: Path) -> dict:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -281,6 +294,14 @@ class PrepareImageTests(TempDirTestCase):
             process_image(str(source), str(self.output), "logo")
         with self.assertRaisesRegex(WorkflowError, "only when the source"):
             process_image(str(self.source), str(self.output), "logo", options=ProcessingOptions(formats=["svg"]))
+        with self.assertRaisesRegex(WorkflowError, "not supported for SVG"):
+            process_image(
+                str(source),
+                str(self.output),
+                "adjusted-logo",
+                options=ProcessingOptions(formats=["svg"]),
+                color_adjustment=ColorAdjustment(temperature=20),
+            )
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
             ProcessingOptions(formats=["svg", "webp"])
         self.assertFalse(self.output.exists())
@@ -449,6 +470,133 @@ class BatchTests(TempDirTestCase):
         )
         self.assertEqual((b["metadata"]["creator"], b["metadata"]["license"]), ("Other", "CC0"))
 
+    def test_color_adjustments_use_job_defaults_and_job_overrides(self):
+        result = process_batch(
+            [
+                ImageJob(source_path=str(self.source), basename="default"),
+                ImageJob(
+                    source_path=str(self.source),
+                    basename="override",
+                    color_adjustment=ColorAdjustment(temperature=-80),
+                ),
+            ],
+            JobDefaults(
+                output_dir=str(self.output),
+                color_adjustment=ColorAdjustment(temperature=80),
+            ),
+        )
+        self.assertEqual(result["status"], "completed")
+        default = self.sidecar(self.output / "default.json")["processing"]["color_adjustment"]
+        override = self.sidecar(self.output / "override.json")["processing"]["color_adjustment"]
+        self.assertEqual(default["temperature"], 80)
+        self.assertEqual(override["temperature"], -80)
+
+
+class ColorAdjustmentTests(TempDirTestCase):
+    def test_temperature_and_tint_shift_color_and_preserve_alpha(self):
+        source = Image.new("RGBA", (1, 1), (128, 128, 128, 73))
+        warm = apply_color_adjustment(source, ColorAdjustment(temperature=100))
+        cool = apply_color_adjustment(source, ColorAdjustment(temperature=-100))
+        magenta = apply_color_adjustment(source, ColorAdjustment(tint=100))
+        green = apply_color_adjustment(source, ColorAdjustment(tint=-100))
+        try:
+            warm_pixel = self.pixel(warm)
+            cool_pixel = self.pixel(cool)
+            magenta_pixel = self.pixel(magenta)
+            green_pixel = self.pixel(green)
+            self.assertGreater(warm_pixel[0], warm_pixel[2])
+            self.assertGreater(cool_pixel[2], cool_pixel[0])
+            self.assertGreater(magenta_pixel[0], magenta_pixel[1])
+            self.assertGreater(magenta_pixel[2], magenta_pixel[1])
+            self.assertGreater(green_pixel[1], green_pixel[0])
+            self.assertGreater(green_pixel[1], green_pixel[2])
+            self.assertEqual([pixel[3] for pixel in (warm_pixel, cool_pixel, magenta_pixel, green_pixel)], [73] * 4)
+        finally:
+            source.close()
+            warm.close()
+            cool.close()
+            magenta.close()
+            green.close()
+
+    def test_enhancement_neutral_values_and_bounds(self):
+        source = Image.new("RGB", (2, 1))
+        source.putpixel((0, 0), (200, 30, 30))
+        source.putpixel((1, 0), (30, 200, 30))
+        neutral = apply_color_adjustment(source, ColorAdjustment())
+        grayscale = apply_color_adjustment(source, ColorAdjustment(saturation=0))
+        dark = apply_color_adjustment(source, ColorAdjustment(brightness=0))
+        try:
+            self.assertEqual(neutral.tobytes(), source.tobytes())
+            grayscale_pixel = self.pixel(grayscale)
+            self.assertEqual(grayscale_pixel[0], grayscale_pixel[1])
+            self.assertEqual(self.pixel(dark), (0, 0, 0))
+        finally:
+            source.close()
+            neutral.close()
+            grayscale.close()
+            dark.close()
+        with self.assertRaises(ValueError):
+            ColorAdjustment(temperature=101)
+        with self.assertRaises(ValueError):
+            ColorAdjustmentOverride(contrast=201)
+
+    def test_global_color_settings_and_partial_variant_overrides_reprocess(self):
+        source = self.root / "gray.png"
+        Image.new("RGB", (8, 8), (128, 128, 128)).save(source)
+        result = process_image(
+            str(source),
+            str(self.output),
+            "gray",
+            color_adjustment=ColorAdjustment(temperature=80, saturation=140),
+            variants=[
+                Variant(options=ProcessingOptions(formats=["webp"])),
+                Variant(
+                    name="cool",
+                    options=ProcessingOptions(
+                        formats=["webp"], color_adjustment=ColorAdjustmentOverride(temperature=-80)
+                    ),
+                ),
+                Variant(
+                    name="reset",
+                    options=ProcessingOptions(
+                        formats=["webp"],
+                        color_adjustment=ColorAdjustmentOverride(temperature=0, saturation=100),
+                    ),
+                ),
+            ],
+            copy_original=True,
+        )
+        sidecar_path = Path(result["sidecar"])
+        sidecar = self.sidecar(sidecar_path)
+        self.assertEqual(sidecar["processing"]["color_adjustment"]["temperature"], 80)
+        self.assertIsNone(sidecar["processing"]["variants"][0]["options"].get("color_adjustment"))
+        self.assertEqual(sidecar["processing"]["variants"][1]["options"]["color_adjustment"], {"temperature": -80})
+        self.assertEqual(
+            sidecar["processing"]["variants"][2]["options"]["color_adjustment"],
+            {"temperature": 0, "saturation": 100},
+        )
+
+        with Image.open(self.output / "gray.webp") as warm, Image.open(self.output / "gray-cool.webp") as cool:
+            warm_pixel = self.pixel(warm)
+            cool_pixel = self.pixel(cool)
+            self.assertGreater(warm_pixel[0], warm_pixel[2])
+            self.assertGreater(cool_pixel[2], cool_pixel[0])
+
+        reprocessed = reprocess_image(str(sidecar_path), source_path=str(source), dry_run=True)
+        self.assertTrue(reprocessed["dry_run"])
+        reprocess_image(str(sidecar_path), source_path=str(source))
+        stored = self.sidecar(sidecar_path)
+        self.assertEqual(stored["processing"]["color_adjustment"]["temperature"], 80)
+        self.assertEqual(stored["processing"]["variants"][1]["options"]["color_adjustment"], {"temperature": -80})
+        reprocess_image(
+            str(sidecar_path),
+            source_path=str(source),
+            color_adjustment=ColorAdjustment(temperature=-60),
+        )
+        updated = self.sidecar(sidecar_path)
+        self.assertEqual(updated["processing"]["color_adjustment"]["temperature"], -60)
+        self.assertEqual(updated["processing"]["variants"][1]["options"]["color_adjustment"], {"temperature": -80})
+
     def test_precheck_failure_writes_nothing(self):
         broken = self.root / "broken.png"
         broken.write_bytes(b"no image")
@@ -548,6 +696,134 @@ class ReprocessTests(TempDirTestCase):
         self.assertEqual(upgraded["processing"]["variants"][0]["options"]["max_width"], 40)
         self.assertTrue(upgraded["processing"]["copy_original"])
         self.assertIn("$schema", upgraded)
+
+
+class PreviewTests(TempDirTestCase):
+    def _track_preview(self, result: dict) -> Path:
+        page = Path(result["preview_page"])
+        self.addCleanup(shutil.rmtree, page.parent, ignore_errors=True)
+        return page
+
+    def test_preview_page_and_contact_sheet_do_not_write_project_outputs(self):
+        result = process_image(str(self.source), str(self.output), "preview&photo", preview=True)
+        page = self._track_preview(result)
+
+        self.assertTrue(result["dry_run"])
+        self.assertFalse(self.output.exists())
+        self.assertFalse(result["preview_opened"])
+        self.assertTrue(page.is_file())
+        document = page.read_text(encoding="utf-8")
+        self.assertIn("image-0000.jpg", document)
+        self.assertIn("image-0001.webp", document)
+        self.assertIn("preview&amp;photo.jpg", document)
+        self.assertNotIn("preview&photo.jpg", document)
+        self.assertIn("Dimensions", document)
+        self.assertIn("Quality", document)
+
+        with Image.open(io.BytesIO(result["_preview_image"])) as contact_sheet:
+            self.assertEqual(contact_sheet.format, "JPEG")
+            self.assertLessEqual(max(contact_sheet.size), 1024)
+        with Image.open(page.parent / "image-0000.jpg") as output:
+            self.assertEqual((output.width, output.height), (80, 40))
+
+    def test_preview_opens_only_on_request_and_open_requires_preview(self):
+        with patch("image_preparation_mcp.preview.webbrowser.open", return_value=True) as open_browser:
+            result = process_image(str(self.source), str(self.output), "open", preview=True, open_preview=True)
+        self._track_preview(result)
+        self.assertTrue(result["preview_opened"])
+        open_browser.assert_called_once_with(Path(result["preview_page"]).as_uri())
+
+        with self.assertRaisesRegex(WorkflowError, "open requires preview=true"):
+            process_image(str(self.source), str(self.output), "invalid", open_preview=True)
+        self.assertFalse(self.output.exists())
+
+    def test_svg_preview_is_html_only_and_keeps_source_bytes(self):
+        source = self.root / "source.svg"
+        svg = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+        source.write_bytes(svg)
+
+        result = process_image(
+            str(source), str(self.output), "vector", options=ProcessingOptions(formats=["svg"]), preview=True
+        )
+        page = self._track_preview(result)
+
+        self.assertNotIn("_preview_image", result)
+        document = page.read_text(encoding="utf-8")
+        self.assertIn('<img src="image-0000.svg"', document)
+        self.assertNotIn('<a href="image-0000.svg"', document)
+        self.assertNotIn("<script>", document)
+        self.assertEqual((page.parent / "image-0000.svg").read_bytes(), svg)
+        self.assertFalse(self.output.exists())
+
+    def test_batch_preview_creates_one_page_and_one_thumbnail_per_raster_job(self):
+        second = self.root / "second.png"
+        Image.new("RGB", (20, 40), "blue").save(second)
+        output = self.root / "batch"
+        jobs = [
+            ImageJob(source_path=str(self.source), basename="first", output_dir=str(output)),
+            ImageJob(source_path=str(second), basename="second", output_dir=str(output)),
+        ]
+
+        result = process_batch(jobs, preview=True)
+        page = self._track_preview(result)
+
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(result["status"], "completed")
+        self.assertFalse(output.exists())
+        document = page.read_text(encoding="utf-8")
+        self.assertIn("Job 1: first", document)
+        self.assertIn("Job 2: second", document)
+        self.assertEqual(document.count("<figure>"), 4)
+        with Image.open(io.BytesIO(result["_preview_image"])) as overview:
+            self.assertLessEqual(max(overview.size), 1024)
+
+    def test_reprocess_preview_leaves_sidecar_and_existing_outputs_unchanged(self):
+        prepared = process_image(str(self.source), str(self.output), "existing", copy_original=True)
+        sidecar = Path(prepared["sidecar"])
+        sidecar_before = sidecar.read_bytes()
+        jpg_before = (self.output / "existing.jpg").read_bytes()
+        webp_before = (self.output / "existing.webp").read_bytes()
+
+        result = reprocess_image(
+            str(sidecar),
+            options=ProcessingOptions(formats=["jpg"], max_width=20),
+            preview=True,
+        )
+        page = self._track_preview(result)
+
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(result["replaced"], ["existing.jpg"])
+        self.assertEqual(result["deleted"], ["existing.webp"])
+        self.assertEqual(sidecar.read_bytes(), sidecar_before)
+        self.assertEqual((self.output / "existing.jpg").read_bytes(), jpg_before)
+        self.assertEqual((self.output / "existing.webp").read_bytes(), webp_before)
+        self.assertIn("existing.jpg", page.read_text(encoding="utf-8"))
+
+    def test_each_preview_call_cleans_owned_directories_older_than_24_hours(self):
+        preview_root = Path(tempfile.gettempdir()) / "image-preparation-mcp" / "previews"
+        preview_root.mkdir(parents=True, exist_ok=True)
+        expired = preview_root / f"preview-{'a' * 32}"
+        expired.mkdir()
+        self.addCleanup(shutil.rmtree, expired, ignore_errors=True)
+        old_time = time.time() - 24 * 60 * 60 - 1
+        os.utime(expired, (old_time, old_time))
+
+        result = process_image(str(self.source), str(self.output), "cleanup", preview=True)
+        self._track_preview(result)
+
+        self.assertFalse(expired.exists())
+
+    def test_preview_page_enforces_temporary_size_limit(self):
+        preview_root = Path(tempfile.gettempdir()) / "image-preparation-mcp" / "previews"
+        preview_root.mkdir(parents=True, exist_ok=True)
+        before = {path.name for path in preview_root.iterdir()}
+        with (
+            patch("image_preparation_mcp.preview.MAX_PREVIEW_BYTES", 1),
+            self.assertRaisesRegex(WorkflowError, "temporary preview limit"),
+        ):
+            process_image(str(self.source), str(self.output), "too-large", preview=True)
+        self.assertFalse(self.output.exists())
+        self.assertEqual({path.name for path in preview_root.iterdir()}, before)
 
 
 class EmbeddedMetadataTests(TempDirTestCase):
@@ -716,6 +992,10 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         "inventory_entry",
                     },
                 )
+                prepare_schema = next(tool.input_schema for tool in tools.tools if tool.name == "prepare_image")
+                self.assertIn("preview", prepare_schema["properties"])
+                self.assertIn("open", prepare_schema["properties"])
+                self.assertIn("color_adjustment", prepare_schema["properties"])
                 inspected = await session.call_tool("inspect_source", {"source_path": str(source)})
                 self.assertFalse(inspected.is_error)
                 self.assertEqual((inspected.structured_content or {})["width"], 32)
@@ -730,12 +1010,24 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         "output_dir": str(output),
                         "basename": "test",
                         "metadata": {"creator": "Artist", "license": "CC BY 4.0"},
-                        "variants": [{"options": {"max_width": 16}}, {"name": "og", "options": {"formats": ["jpg"]}}],
+                        "color_adjustment": {"temperature": 50, "tint": 20},
+                        "variants": [
+                            {"options": {"max_width": 16}},
+                            {
+                                "name": "og",
+                                "options": {"formats": ["jpg"], "color_adjustment": {"temperature": -30}},
+                            },
+                        ],
                     },
                 )
                 self.assertFalse(prepared.is_error)
                 self.assertTrue((output / "test.webp").exists())
                 self.assertTrue((output / "test-og.jpg").exists())
+                sidecar = json.loads((output / "test.json").read_text(encoding="utf-8"))
+                self.assertEqual(sidecar["processing"]["color_adjustment"]["temperature"], 50)
+                self.assertEqual(
+                    sidecar["processing"]["variants"][1]["options"]["color_adjustment"]["temperature"], -30
+                )
                 duplicate = await session.call_tool(
                     "prepare_image", {"source_path": str(source), "output_dir": str(output), "basename": "test"}
                 )
@@ -745,6 +1037,26 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     {"jobs": [{"source_path": str(source), "basename": "b"}], "defaults": {"output_dir": str(output)}},
                 )
                 self.assertEqual((batch.structured_content or {})["status"], "completed")
+                preview = await session.call_tool(
+                    "prepare_image",
+                    {
+                        "source_path": str(source),
+                        "output_dir": str(output),
+                        "basename": "previewed",
+                        "preview": True,
+                    },
+                )
+                self.assertFalse(preview.is_error)
+                preview_data = preview.structured_content or {}
+                preview_page = Path(preview_data["preview_page"])
+                self.addCleanup(shutil.rmtree, preview_page.parent, ignore_errors=True)
+                self.assertTrue(preview_data["dry_run"])
+                self.assertFalse((output / "previewed.jpg").exists())
+                image_blocks = [block for block in preview.content if block.type == "image"]
+                self.assertEqual(len(image_blocks), 1)
+                self.assertEqual(image_blocks[0].mime_type, "image/jpeg")
+                with Image.open(io.BytesIO(base64.b64decode(image_blocks[0].data))) as inline_image:
+                    self.assertLessEqual(max(inline_image.size), 1024)
                 sidecar = str(output / "test.json")
                 inventory = await session.call_tool("inventory_entry", {"sidecar_path": sidecar})
                 self.assertIn("Artist", (inventory.structured_content or {})["markdown_row"])
